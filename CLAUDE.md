@@ -88,11 +88,13 @@ Python-бэкенд для верификации, риск-менеджмент
 2. После написания кода — запустить ruff, mypy, pytest
 3. После прохождения тестов — git commit с осмысленным сообщением
 4. Не переходить к следующему модулю до зелёного CI
-5. После каждой итерации обязательно проверять:
+5. After each iteration, verify:
    ```bash
-   git status            # нет ли неотслеженных файлов
-   git diff --cached     # все ли запланированные изменения в коммите
-   git log --stat -1     # что именно попало в последний коммит
+   git status            # no untracked or modified files outside the iteration scope
+   git diff --cached     # all planned changes are staged
+   git log --stat -1     # verify what's in the last commit
+   pytest --tb=short     # all tests still green
+   make test-critical    # critical-path coverage: --cov-fail-under=100 for critical modules
    ```
-   Если есть orphan changes — либо коммитить сразу с пометкой "follow-up",
-   либо явно `git stash` и решить позже.
+   If orphan changes exist — either commit them immediately with a "follow-up" tag,
+   or explicitly `git stash` them with a note.
