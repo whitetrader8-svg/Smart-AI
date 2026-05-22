@@ -2,9 +2,6 @@
 
 All provider-level errors inherit from ProviderError so callers can catch
 the entire family with a single except clause.
-
-Note: ConnectionError intentionally shadows Python's built-in within this
-module. Use ``builtins.ConnectionError`` if you need both in the same scope.
 """
 
 
@@ -12,7 +9,7 @@ class ProviderError(Exception):
     """Base class for all provider-related errors."""
 
 
-class ConnectionError(ProviderError):
+class ProviderConnectionError(ProviderError):
     """Provider is unreachable or the connection was lost."""
 
 

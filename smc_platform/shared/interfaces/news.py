@@ -31,7 +31,7 @@ class NewsProvider(ABC):
             List of :class:`NewsEvent` objects sorted by timestamp ascending.
 
         Raises:
-            ConnectionError: If the provider is not reachable.
+            ProviderConnectionError: If the provider is not reachable.
         """
 
     @abstractmethod
@@ -48,5 +48,5 @@ class NewsProvider(ABC):
             An :class:`AsyncIterator` of :class:`NewsEvent` objects as they arrive.
 
         Raises:
-            ConnectionError: If the provider is not reachable.
+            ProviderConnectionError: If the provider is not reachable.
         """

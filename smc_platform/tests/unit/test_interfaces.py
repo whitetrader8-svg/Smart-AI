@@ -38,11 +38,11 @@ from smc_platform.shared.interfaces.exceptions import (
     InconsistentDataError,
     InsufficientBalanceError,
     OrderRejectedError,
+    ProviderConnectionError,
     ProviderError,
     RateLimitError,
     SymbolNotSupportedError,
 )
-from smc_platform.shared.interfaces.exceptions import ConnectionError as ProviderConnectionError
 from smc_platform.shared.interfaces.market_data import MarketDataProvider
 from smc_platform.shared.interfaces.news import NewsProvider
 from smc_platform.tests.mocks import (

@@ -66,7 +66,7 @@ class MarketDataProvider(ABC):
             InconsistentDataError: If returned timestamps are not strictly
                 monotonically increasing.
             SymbolNotSupportedError: If *symbol* is not available.
-            ConnectionError: If the provider is not reachable.
+            ProviderConnectionError: If the provider is not reachable.
         """
 
     @abstractmethod
@@ -96,7 +96,7 @@ class MarketDataProvider(ABC):
 
         Raises:
             SymbolNotSupportedError: If *symbol* is not available.
-            ConnectionError: If the provider is not reachable.
+            ProviderConnectionError: If the provider is not reachable.
         """
 
     @abstractmethod
@@ -111,7 +111,7 @@ class MarketDataProvider(ABC):
 
         Raises:
             SymbolNotSupportedError: If *symbol* is not available.
-            ConnectionError: If the provider is not reachable.
+            ProviderConnectionError: If the provider is not reachable.
         """
 
     @abstractmethod

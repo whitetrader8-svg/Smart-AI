@@ -38,7 +38,7 @@ class BrokerProvider(ABC):
             Latency in milliseconds.
 
         Raises:
-            ConnectionError: If the broker is not reachable.
+            ProviderConnectionError: If the broker is not reachable.
         """
 
     # ── Order management ───────────────────────────────────────────────────────
@@ -58,7 +58,7 @@ class BrokerProvider(ABC):
             OrderRejectedError: If the broker refuses the order.
             InsufficientBalanceError: If account margin is too low.
             SymbolNotSupportedError: If the symbol is not tradeable.
-            ConnectionError: If the broker is not reachable.
+            ProviderConnectionError: If the broker is not reachable.
         """
 
     @abstractmethod
@@ -73,7 +73,7 @@ class BrokerProvider(ABC):
             was not found or was already in a terminal state.
 
         Raises:
-            ConnectionError: If the broker is not reachable.
+            ProviderConnectionError: If the broker is not reachable.
         """
 
     @abstractmethod
@@ -94,7 +94,7 @@ class BrokerProvider(ABC):
 
         Raises:
             OrderRejectedError: If the broker refuses the amendment.
-            ConnectionError: If the broker is not reachable.
+            ProviderConnectionError: If the broker is not reachable.
         """
 
     @abstractmethod
@@ -108,7 +108,7 @@ class BrokerProvider(ABC):
             The :class:`Order` snapshot, or ``None`` if not found.
 
         Raises:
-            ConnectionError: If the broker is not reachable.
+            ProviderConnectionError: If the broker is not reachable.
         """
 
     @abstractmethod
@@ -124,7 +124,7 @@ class BrokerProvider(ABC):
             List of open :class:`Order` snapshots.
 
         Raises:
-            ConnectionError: If the broker is not reachable.
+            ProviderConnectionError: If the broker is not reachable.
         """
 
     # ── Positions & account ────────────────────────────────────────────────────
@@ -142,7 +142,7 @@ class BrokerProvider(ABC):
             List of open :class:`Position` snapshots.
 
         Raises:
-            ConnectionError: If the broker is not reachable.
+            ProviderConnectionError: If the broker is not reachable.
         """
 
     @abstractmethod
@@ -153,7 +153,7 @@ class BrokerProvider(ABC):
             :class:`Balance` for the account's primary currency.
 
         Raises:
-            ConnectionError: If the broker is not reachable.
+            ProviderConnectionError: If the broker is not reachable.
         """
 
     @abstractmethod
@@ -168,7 +168,7 @@ class BrokerProvider(ABC):
 
         Raises:
             SymbolNotSupportedError: If the symbol is unknown.
-            ConnectionError: If the broker is not reachable.
+            ProviderConnectionError: If the broker is not reachable.
         """
 
     @abstractmethod
@@ -179,7 +179,7 @@ class BrokerProvider(ABC):
             :class:`AccountInfo` with account metadata and balance list.
 
         Raises:
-            ConnectionError: If the broker is not reachable.
+            ProviderConnectionError: If the broker is not reachable.
         """
 
     # ── Streaming updates ──────────────────────────────────────────────────────
@@ -200,7 +200,7 @@ class BrokerProvider(ABC):
             An :class:`AsyncIterator` of :class:`OrderUpdate` events.
 
         Raises:
-            ConnectionError: If the broker is not reachable.
+            ProviderConnectionError: If the broker is not reachable.
         """
 
     @abstractmethod
@@ -219,5 +219,5 @@ class BrokerProvider(ABC):
             An :class:`AsyncIterator` of :class:`PositionUpdate` events.
 
         Raises:
-            ConnectionError: If the broker is not reachable.
+            ProviderConnectionError: If the broker is not reachable.
         """
