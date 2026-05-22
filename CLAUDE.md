@@ -64,6 +64,25 @@ Python-бэкенд для верификации, риск-менеджмент
 - Никогда не пропускай валидацию входных данных в публичных API
 - Никогда не используй look-ahead данные в backtest и ML-обучении
 
+## Exception Handling Rules
+1. Всегда импортируй исключения провайдеров явно из `shared.interfaces.exceptions`:
+   ```python
+   from smc_platform.shared.interfaces.exceptions import ProviderConnectionError, RateLimitError
+   ```
+2. Никогда не используй голый `except:` или `except Exception:` — лови конкретные типы.
+3. Никогда не лови встроенный `ConnectionError` — используй `ProviderConnectionError`.
+4. Кастомные исключения должны содержать машиночитаемый контекст:
+   ```python
+   raise OrderRejectedError(
+       message="Limit price outside allowed range",
+       reason="PRICE_OUT_OF_RANGE",
+   )  # order_id, symbol, reason — в kwargs или подклассе
+   ```
+5. Логируй исключения через `structlog.exception`, а не `logger.error(str(e))`:
+   ```python
+   log.exception("order_placement_failed", order_id=order.order_id, symbol=order.symbol)
+   ```
+
 ## Workflow
 1. Перед началом работы над модулем — показать план реализации
 2. После написания кода — запустить ruff, mypy, pytest
