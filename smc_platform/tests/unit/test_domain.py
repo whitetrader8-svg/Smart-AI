@@ -309,6 +309,47 @@ class TestPosition:
         p = _position()
         assert Position.model_validate_json(p.model_dump_json()) == p
 
+    def test_json_round_trip_preserves_high_precision_pnl(self) -> None:
+        # These two prices differ by exactly 1 ULP at 17 decimal places.
+        # The subtraction yields Decimal("1"), so unrealized_pnl == quantity
+        # — which has 18 significant digits, beyond float64's 15-17 digit limit.
+        entry = Decimal("1.00000000000000001")
+        current = Decimal("2.00000000000000001")
+        qty = Decimal("1.23456789012345678")  # 18 significant digits
+
+        p = _position(entry_price=entry, current_price=current, quantity=qty)
+
+        expected_upnl = p.unrealized_pnl  # == qty == 1.23456789012345678
+        assert len(str(expected_upnl).split(".")[-1]) > 15, (
+            "test precondition: unrealized_pnl must have >15 decimal places"
+        )
+
+        json_str = p.model_dump_json()
+        restored = Position.model_validate_json(json_str)
+
+        # 1. Numeric equality of the computed property
+        assert restored.unrealized_pnl == expected_upnl
+
+        # 2. Bit-for-bit: exact Decimal coefficient + exponent must match.
+        #    Decimal.as_tuple() exposes (sign, digits-tuple, exponent) —
+        #    the only comparison that catches silent trailing-zero loss.
+        assert restored.quantity.as_tuple() == p.quantity.as_tuple()
+        assert restored.entry_price.as_tuple() == p.entry_price.as_tuple()
+        assert restored.current_price.as_tuple() == p.current_price.as_tuple()
+
+        # 3. Demonstrate the failure mode: float cannot represent qty exactly.
+        #    If Pydantic had serialised Decimal as float, this would corrupt data.
+        import json as _json
+
+        raw = _json.loads(json_str)
+        assert isinstance(raw["quantity"], str), (
+            "Decimal must be serialised as JSON string, not float"
+        )
+        assert raw["quantity"] == str(qty)
+        assert Decimal(str(float(qty))) != qty, (
+            "float(qty) loses precision — confirms string serialisation is required"
+        )
+
     def test_immutable(self) -> None:
         p = _position()
         with pytest.raises(pydantic.ValidationError):
