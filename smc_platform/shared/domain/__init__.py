@@ -15,9 +15,9 @@ from .order import Fill, Order
 from .position import Position
 from .signal import Signal
 from .structure import (
+    FVG,
     BOSEvent,
     CHoCHEvent,
-    FVG,
     LiquidityZone,
     OrderBlock,
     SwingPoint,
@@ -25,11 +25,11 @@ from .structure import (
 from .types import UTCDatetime
 
 __all__ = [
-    "BOSEvent",
-    "Candle",
-    "CHoCHEvent",
-    "Confidence",
     "FVG",
+    "BOSEvent",
+    "CHoCHEvent",
+    "Candle",
+    "Confidence",
     "Fill",
     "LiquidityZone",
     "MarketRegime",

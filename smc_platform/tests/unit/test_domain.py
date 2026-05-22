@@ -1,5 +1,5 @@
 """Unit tests for shared domain value objects."""
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pydantic
@@ -21,15 +21,15 @@ from smc_platform.shared.domain.order import Fill, Order
 from smc_platform.shared.domain.position import Position
 from smc_platform.shared.domain.signal import Signal
 from smc_platform.shared.domain.structure import (
+    FVG,
     BOSEvent,
     CHoCHEvent,
-    FVG,
     LiquidityZone,
     OrderBlock,
     SwingPoint,
 )
 
-UTC = timezone.utc
+UTC = UTC
 NOW = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
 
 
