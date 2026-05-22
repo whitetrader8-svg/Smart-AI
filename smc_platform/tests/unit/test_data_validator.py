@@ -697,7 +697,7 @@ def valid_candle_series(draw: st.DrawFn) -> list[Candle]:
 
 class TestHypothesis:
     @given(valid_candle_series())
-    @settings(max_examples=50, suppress_health_check=[HealthCheck.too_slow])
+    @settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
     def test_valid_series_always_reports_valid(self, candles: list[Candle]) -> None:
         cfg = ValidationConfig(strict_mode=False, allow_zero_volume=True, lookback_for_stats=10)
         v = DataValidator(config=cfg, _now=lambda: _NOW)
@@ -705,7 +705,7 @@ class TestHypothesis:
         assert report.valid, f"Unexpected issues: {report.issues}"
 
     @given(valid_candle_series())
-    @settings(max_examples=40, suppress_health_check=[HealthCheck.too_slow])
+    @settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
     def test_duplicate_timestamp_always_detected(self, candles: list[Candle]) -> None:
         assume(len(candles) >= 2)
         # Duplicate the first timestamp onto the second candle
