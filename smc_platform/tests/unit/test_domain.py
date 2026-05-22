@@ -1,4 +1,5 @@
 """Unit tests for shared domain value objects."""
+import decimal
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -638,3 +639,52 @@ class TestEnums:
     def test_position_status_values(self) -> None:
         assert PositionStatus.OPEN == "OPEN"
         assert PositionStatus.CLOSED == "CLOSED"
+
+
+# ── Decimal context ────────────────────────────────────────────────────────────
+
+
+class TestDecimalContext:
+    """Verify configure_decimal_context() sets the correct arithmetic guarantees."""
+
+    def setup_method(self) -> None:
+        from smc_platform.shared.domain.precision import configure_decimal_context
+
+        configure_decimal_context()
+
+    def test_precision_is_28(self) -> None:
+        from smc_platform.shared.domain.precision import get_context
+
+        assert get_context().prec == 28
+
+    def test_rounding_is_half_even(self) -> None:
+        from smc_platform.shared.domain.precision import get_context
+
+        assert get_context().rounding == decimal.ROUND_HALF_EVEN
+
+    def test_trap_division_by_zero(self) -> None:
+        with pytest.raises(decimal.DivisionByZero):
+            Decimal("1") / Decimal("0")
+
+    def test_trap_invalid_operation(self) -> None:
+        with pytest.raises(decimal.InvalidOperation):
+            Decimal("0") / Decimal("0")  # 0/0 is indeterminate → InvalidOperation
+
+    def test_trap_overflow(self) -> None:
+        from smc_platform.shared.domain.precision import PRECISION, get_context
+
+        ctx = get_context()
+        assert ctx.traps[decimal.Overflow]
+        assert ctx.prec == PRECISION
+
+    def test_default_context_patched(self) -> None:
+        from smc_platform.shared.domain.precision import PRECISION, ROUNDING
+
+        assert decimal.DefaultContext.prec == PRECISION
+        assert decimal.DefaultContext.rounding == ROUNDING
+
+    def test_constants_values(self) -> None:
+        from smc_platform.shared.domain.precision import PRECISION, ROUNDING
+
+        assert PRECISION == 28
+        assert ROUNDING == decimal.ROUND_HALF_EVEN

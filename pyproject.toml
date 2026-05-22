@@ -90,3 +90,6 @@ filterwarnings = [
     "ignore::DeprecationWarning",
     "ignore::UserWarning",
 ]
+markers = [
+    "critical_path: marks tests for critical-path modules that require 100% coverage",
+]
