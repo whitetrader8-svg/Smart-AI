@@ -1,0 +1,34 @@
+line-length = 100
+target-version = "py311"
+src = ["."]
+
+[lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "B",    # flake8-bugbear
+    "UP",   # pyupgrade
+    "RUF",  # ruff-specific rules
+    "SIM",  # flake8-simplify
+    "ARG",  # flake8-unused-arguments
+]
+ignore = [
+    "E501",   # line too long — handled by formatter
+    "B008",   # do not perform function calls in default arguments (FastAPI pattern)
+    "ARG001", # unused function argument — common in abstract methods
+    "ARG002", # unused method argument — common in abstract methods
+]
+
+[lint.per-file-ignores]
+"tests/**/*.py" = ["ARG", "S101"]
+"**/migrations/*.py" = ["E501"]
+
+[lint.isort]
+known-first-party = ["services", "ml", "governance", "shared"]
+
+[format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false

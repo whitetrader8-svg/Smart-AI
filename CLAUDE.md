@@ -1,0 +1,71 @@
+# SMC Trading Platform — Context for Claude Code
+
+## Project Overview
+Production-grade автономная торговая платформа на основе Smart Money Concepts (SMC). 
+Гибридная архитектура: Pine Script на TradingView для первичной генерации сигналов + 
+Python-бэкенд для верификации, риск-менеджмента и исполнения через брокерские API.
+
+## Technology Stack
+- Language: Python 3.11+
+- Async runtime: asyncio
+- Web framework: FastAPI
+- Validation: Pydantic v2
+- ORM: SQLAlchemy 2.0 (async)
+- Database: PostgreSQL 15
+- Cache: Redis 7
+- Message bus: NATS JetStream
+- ML: LightGBM, scikit-learn, hmmlearn, stable-baselines3
+- Testing: pytest, pytest-asyncio, hypothesis
+- Observability: OpenTelemetry, Prometheus, Grafana, Loki
+- Container: Docker + Kubernetes
+
+## Coding Rules
+1. Все денежные значения — `decimal.Decimal`, никогда float.
+2. Все timestamps — `datetime` с `tz=UTC`.
+3. Type hints обязательны везде.
+4. Pydantic models с `frozen=True` для иммутабельности доменных объектов.
+5. Async/await для всех I/O операций.
+6. Docstrings в Google style для всех публичных функций.
+7. Покрытие тестами ≥ 85% для бизнес-логики, 100% для critical-path.
+8. Никаких `print()` — только `structlog`.
+9. Никаких magic numbers — все константы в config или enum.
+
+## Critical-Path Modules (требуют двойного ревью)
+- services/risk_service/risk_manager.py
+- services/risk_service/emergency.py
+- services/execution_service/order_manager.py
+- governance/policy_enforcer.py
+- ml/signal_model.py (inference path)
+
+В этих модулях:
+- Property-based тесты через hypothesis обязательны
+- Никаких изменений без явного подтверждения от меня
+- План реализации должен быть согласован ДО написания кода
+
+## Project Structure
+[здесь будет финальная структура из обсуждения]
+
+## Architecture Decisions
+- Микросервисная архитектура с NATS JetStream как event bus
+- Event sourcing для аудита и replay
+- Provider abstraction для брокеров и data-источников
+- HotConfig через etcd для runtime-конфигурации
+- ML pipeline: features → LightGBM → isotonic calibration → SignalScore
+- Regime classification через Gaussian HMM
+- Exit management через PPO RL-агента
+- Purged k-fold CV (López de Prado) для валидации моделей
+- Investment Policy Statement как код с machine-enforced правилами
+
+## Forbidden Actions
+- Никогда не выполняй rm, git push, git reset --hard без явного подтверждения
+- Никогда не модифицируй файлы вне каталога проекта
+- Никогда не коммить секреты или API-ключи
+- Никогда не используй float для финансовых расчётов
+- Никогда не пропускай валидацию входных данных в публичных API
+- Никогда не используй look-ahead данные в backtest и ML-обучении
+
+## Workflow
+1. Перед началом работы над модулем — показать план реализации
+2. После написания кода — запустить ruff, mypy, pytest
+3. После прохождения тестов — git commit с осмысленным сообщением
+4. Не переходить к следующему модулю до зелёного CI
