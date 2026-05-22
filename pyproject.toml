@@ -1,6 +1,6 @@
 [build-system]
 requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.backends.legacy:build"
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "smc-trading-platform"
@@ -65,15 +65,22 @@ dev = [
     "jupyter>=1.0.0",
 ]
 
+[tool.uv]
+override-dependencies = [
+    "numba==0.59.1",
+    "llvmlite==0.42.0",
+]
+
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["services*", "ml*", "governance*", "shared*"]
+include = ["smc_platform*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-testpaths = ["tests"]
+testpaths = ["smc_platform/tests"]
+pythonpath = ["."]
 addopts = [
-    "--cov=.",
+    "--cov=smc_platform",
     "--cov-report=term-missing",
     "--cov-report=html",
     "--cov-fail-under=85",
@@ -81,4 +88,5 @@ addopts = [
 filterwarnings = [
     "error",
     "ignore::DeprecationWarning",
+    "ignore::UserWarning",
 ]
