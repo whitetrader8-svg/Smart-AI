@@ -36,10 +36,12 @@ test-critical:
 	    tests/unit/test_data_validator.py \
 	    tests/unit/test_smc_engine.py \
 	    tests/unit/test_structure_memory.py \
+	    tests/unit/test_signal_engine.py \
 	    --cov=shared/domain \
 	    --cov=shared/validators \
 	    --cov=services/signal_service/smc \
 	    --cov=services/signal_service/memory \
+	    --cov=services/signal_service/signal_engine \
 	    --cov-fail-under=95 \
 	    --cov-report=term-missing \
 	    --override-ini="addopts="
