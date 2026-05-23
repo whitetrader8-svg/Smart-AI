@@ -104,8 +104,11 @@ def update_fvg_fill_ratio(fvg: _ActiveFVG, candle: Candle) -> Decimal:
     Returns:
         New fill ratio in [0.0, 1.0].
     """
-    if fvg.gap_size == Decimal("0"):
-        return Decimal("1")  # degenerate — treat as filled
+    if fvg.gap_size == Decimal("0"):  # pragma: no cover
+        # Defensive — unreachable via ``detect_fvg`` which only constructs
+        # an ``_ActiveFVG`` when the strict-gap inequalities hold (gap > 0).
+        # Kept to protect against externally-constructed FVGs with zero gap.
+        return Decimal("1")
 
     if fvg.is_bull:
         if candle.low >= fvg.zone_high:

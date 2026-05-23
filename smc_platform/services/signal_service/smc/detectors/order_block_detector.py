@@ -48,7 +48,11 @@ def detect_order_block(
     Returns:
         An ``_ActiveOB`` if a valid OB is found, otherwise ``None``.
     """
-    if bos_bar_index <= 0:
+    if bos_bar_index <= 0:  # pragma: no cover
+        # Defensive — engine never invokes with bos_bar_index <= 0 because BOS
+        # detection itself requires a confirmed swing, which in turn requires
+        # ``swing_length + 1 >= 3`` candles (so cur >= 2). Kept for safety
+        # when the function is called directly from tests / future callers.
         return None
 
     for k in range(bos_bar_index - 1, -1, -1):

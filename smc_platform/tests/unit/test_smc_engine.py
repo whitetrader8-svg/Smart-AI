@@ -1180,6 +1180,99 @@ class TestOrderBlock:
         # At least 2 OBs over both BOS events
         assert len(e.state.active_order_blocks) >= 1
 
+    def test_ob_rejected_when_gap_below_min_impulse_bars(self) -> None:
+        """An origin candle directly preceding the BOS (gap=1) must be
+        rejected when ``min_impulse_bars=2``. Covers the early-break in
+        ``detect_order_block``."""
+        from smc_platform.services.signal_service.smc.config import SMCConfig
+        from smc_platform.services.signal_service.smc.detectors.order_block_detector import (
+            detect_order_block,
+        )
+
+        # Origin (bearish) at index 3, BOS at index 4 → gap=1
+        window = [
+            _c(0, 100, 108, 99, 105),
+            _c(1, 105, 113, 104, 110),
+            _c(2, 110, 118, 109, 115),
+            _c(3, 115, 116, 110, 111),  # bearish origin candidate
+            _c(4, 117, 125, 116, 122),  # BOS bar
+        ]
+        cfg = SMCConfig(  # type: ignore[call-arg]
+            swing_length=2,
+            atr_period=2,
+            impulse_atr_mult=Decimal("0.001"),
+            min_impulse_bars=2,  # ← requires gap >= 2
+        )
+        ob = detect_order_block(window, 4, Decimal("5.0"), cfg, is_bullish_bos=True)
+        assert ob is None
+
+    def test_ob_eviction_when_cap_exceeded_via_flow(self) -> None:
+        """``process_candle`` must evict the oldest OB when the cap overflows.
+        Covers ``engine.py`` line where ``active_order_blocks.pop(0)`` runs."""
+        from smc_platform.services.signal_service.smc._models import _ActiveOB, _InternalSwing
+
+        e = _engine(swing=2, atr=3, impulse=0.5)
+        e.config = SMCConfig(  # type: ignore[call-arg]
+            swing_length=2,
+            atr_period=3,
+            impulse_atr_mult=Decimal("0.5"),
+            max_active_order_blocks=1,  # ← tight cap, second OB evicts first
+        )
+        # Prime ATR with 4 candles, ending with a bearish OB candidate at idx 3
+        base = [
+            _c(0, 100, 108, 99, 105),
+            _c(1, 105, 113, 104, 110),
+            _c(2, 110, 118, 109, 115),
+            _c(3, 115, 116, 110, 111),  # bearish OB candle
+        ]
+        for c in base:
+            e.process_candle(c)
+
+        # First BOS → first OB
+        e._state.trend_context = Trend.BULLISH
+        e._state.last_swing_high = _InternalSwing(
+            is_high=True,
+            price=Decimal("116"),
+            timestamp=_BASE + timedelta(hours=2),
+            window_index=2,
+        )
+        events1 = e.process_candle(_c(4, 117, 125, 116, 122))
+        assert any(ev.event_type == "OB_BULL" for ev in events1)
+        assert len(e.state.active_order_blocks) == 1
+        first_ob_id = e.state.active_order_blocks[0].ob_id
+
+        # Pre-emptively replace the just-formed OB with a synthetic one that
+        # won't be mitigated by the next candle's low, so it stays alive long
+        # enough to be evicted (not mitigated).
+        e._state.active_order_blocks[0] = _ActiveOB(
+            ob_id=first_ob_id,
+            is_bull=True,
+            window_index=3,
+            timestamp=_BASE + timedelta(hours=3),
+            ob_high=Decimal("116"),
+            ob_low=Decimal("50"),  # very low — won't be mitigated
+            open_price=Decimal("115"),
+            atr_at_formation=Decimal("5"),
+            impulse=Decimal("10"),
+            impulse_atr_ratio=Decimal("2"),
+            originated_bos_id="seed",
+        )
+
+        # Setup for second BOS — new bearish OB candle at idx 5
+        e.process_candle(_c(5, 125, 126, 121, 122))  # bearish OB candidate
+        e._state.last_swing_high = _InternalSwing(
+            is_high=True,
+            price=Decimal("126"),
+            timestamp=_BASE + timedelta(hours=4),
+            window_index=4,
+        )
+        events2 = e.process_candle(_c(6, 127, 135, 126, 132))
+        assert any(ev.event_type == "OB_BULL" for ev in events2)
+
+        # Cap respected — only one OB active, and it's the newer one
+        assert len(e.state.active_order_blocks) == 1
+        assert e.state.active_order_blocks[0].ob_id != first_ob_id
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Group 6 — FVG (16 tests)
@@ -1359,6 +1452,53 @@ class TestFVG:
         e.process_candle(_c(4, 112, 116, 111, 114))
         ratio_after_second = e.state.active_fvgs[0].fill_ratio
         assert ratio_after_second == ratio_after_first
+
+    def test_fvg_eviction_when_cap_exceeded_via_flow(self) -> None:
+        """``_detect_fvg`` must evict the oldest active FVG when the cap is
+        exceeded. Covers ``engine.py`` line where ``active_fvgs.pop(0)`` runs."""
+        e = _engine(fill_thr=1.0)  # threshold=1.0 so partial fills don't remove FVGs
+        e.config = SMCConfig(  # type: ignore[call-arg]
+            swing_length=2,
+            atr_period=2,
+            fvg_fill_threshold=Decimal("1.0"),
+            max_active_fvgs=2,  # ← cap at 2; third FVG evicts the oldest
+        )
+
+        # Three bullish FVGs in succession (gap-up sequences).
+        # Each triplet creates one FVG; we keep ascending price so they stay open.
+        candles = [
+            # Triplet 1 → FVG at middle index 1
+            _c(0, 100, 105, 99, 103),
+            _c(1, 103, 108, 102, 106),
+            _c(2, 107, 115, 107, 113),  # Low[2]=107 > High[0]=105 → FVG #1
+            # Buffer to keep prices above zone_high of FVG #1 (107)
+            _c(3, 113, 118, 112, 115),
+            # Triplet 2 → middle index 4
+            _c(4, 115, 120, 114, 118),
+            _c(5, 118, 123, 117, 121),
+            _c(6, 124, 130, 124, 128),  # Low[6]=124 > High[4]=120 → FVG #2
+            # Buffer above zone_high of FVG #2 (124)
+            _c(7, 128, 132, 127, 130),
+            # Triplet 3 → middle index 8
+            _c(8, 130, 134, 129, 132),
+            _c(9, 132, 137, 131, 135),
+            _c(10, 138, 145, 138, 143),  # Low[10]=138 > High[8]=134 → FVG #3
+        ]
+        first_fvg_id: str | None = None
+        for i, c in enumerate(candles):
+            events = e.process_candle(c)
+            fvg_events = [ev for ev in events if ev.event_type == "FVG_BULL"]
+            if fvg_events and first_fvg_id is None:
+                ev0 = fvg_events[0]
+                assert isinstance(ev0, BullishFVGEvent)
+                first_fvg_id = ev0.fvg_id
+            # Sanity — active count never exceeds cap
+            assert len(e.state.active_fvgs) <= 2, f"cap breached at bar {i}"
+
+        # Three FVGs detected total, but only 2 active (oldest evicted)
+        assert len(e.state.active_fvgs) == 2
+        assert first_fvg_id is not None
+        assert first_fvg_id not in {f.fvg_id for f in e.state.active_fvgs}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
