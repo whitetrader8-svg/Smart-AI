@@ -125,6 +125,14 @@ class StructureCache:
         # SWEEP_BULL / SWEEP_BEAR — transient, not stored
         return True
 
+    def get_structure(self, structure_id: str) -> StructureView | None:
+        """O(1) direct lookup by ``structure_id`` — uses the internal index.
+
+        Faster than ``query()`` when the caller already knows the id.  Returns
+        ``None`` if the structure has been evicted/mitigated.
+        """
+        return self._structures.get(structure_id)
+
     def query(self, q: StructureQuery) -> list[StructureView]:
         """Return active structures matching the filter."""
         results: list[StructureView] = list(self._structures.values())

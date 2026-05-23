@@ -1176,6 +1176,34 @@ class TestCachePerformance:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Group 7.5 — Iter 6.5: O(1) get_structure
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestGetStructure:
+    async def test_get_structure_returns_view(self) -> None:
+        mem, _ = await _make_memory()
+        await mem.apply(_ob_bull(1))
+        result = await mem.get_structure(_ob_bull(1).ob_id)
+        assert result is not None
+        assert result.structure_id == _ob_bull(1).ob_id
+
+    async def test_get_structure_returns_none_when_absent(self) -> None:
+        mem, _ = await _make_memory()
+        result = await mem.get_structure("OB:not-found")
+        assert result is None
+
+    async def test_get_structure_returns_none_after_mitigation(self) -> None:
+        mem, _ = await _make_memory()
+        ev = _ob_bull(1)
+        await mem.apply(ev)
+        # Mitigate
+        await mem.apply(_ob_mitigated(2, ev.ob_id))
+        result = await mem.get_structure(ev.ob_id)
+        assert result is None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Group 8 — Repository Abstraction (10 tests)
 # ═══════════════════════════════════════════════════════════════════════════════
 

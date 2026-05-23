@@ -120,6 +120,14 @@ class StructureMemory:
         """Return active structures matching the filter (hot path, no I/O)."""
         return self._cache.query(query)
 
+    async def get_structure(self, structure_id: str) -> StructureView | None:
+        """O(1) lookup by ``structure_id``.  Returns ``None`` if not active.
+
+        Use when the caller already knows the id — avoids the full-scan cost
+        of ``query()``.
+        """
+        return self._cache.get_structure(structure_id)
+
     async def dedup_signal(self, request: SignalDedupRequest) -> SignalDedupResponse:
         """Atomically check and record a signal candidate.
 

@@ -94,6 +94,46 @@ class SignalEngineConfig(BaseModel, frozen=True):
         default_factory=lambda: frozenset[Literal["LOW", "MEDIUM", "HIGH"]]({"HIGH"})
     )
 
+    # ── Iteration 6.5 — performance optimization knobs ────────────────────────
+    # Each switch is individually toggleable so operators can rollback any
+    # optimization without disabling the others.
+    enable_htf_cache: bool = True
+    """Cache HTF trend lookups with TTL = HTF bar duration.
+
+    When ``True``: ``_htf_trend`` reads from in-engine cache first; on miss,
+    queries memory and stores ``(trend, cached_at, valid_until)``.  Saves the
+    async dispatch + dict lookup overhead on hits.
+
+    Trade-off: up to one HTF bar of staleness on trend changes.  Acceptable
+    because tracking trend version cross-process would require memory↔engine
+    coupling — deferred until backtest empirically demonstrates harm.
+    """
+
+    htf_cache_ttl_override_seconds: int | None = Field(default=None, ge=1)
+    """If set, overrides the natural HTF bar duration for cache TTL."""
+
+    enable_preflight_dedup: bool = True
+    """Pre-check incoming events against a bounded ring of recently-emitted
+    idempotency keys *before* features/filters/scoring run.
+
+    Math correctness: the preflight key is computed from
+    ``{direction}:{structure_id}:{structure.created_at_ns}`` — the same
+    formula used for the final ``idempotency_key``.  Property test enforces
+    ``preflight_key ≡ final_idempotency_key``.
+
+    Reading the dedup-reason metric:
+        DEDUP_DUPLICATE_PREFLIGHT — caught by in-engine ring buffer (fast path)
+        DEDUP_DUPLICATE           — caught by Structure Memory full dedup
+        DEDUP_WINDOW              — same structure/direction within window
+
+    Healthy ratio: PREFLIGHT >> DUPLICATE.  If DUPLICATE exceeds PREFLIGHT —
+    either the ring is too small for the workload, or there are concurrent
+    writes bypassing the ring (regression).
+    """
+
+    preflight_dedup_buffer_size: int = Field(100, ge=10, le=10_000)
+    """Capacity of the in-engine FIFO ring of last-emitted idempotency keys."""
+
     @model_validator(mode="after")
     def _validate_weights(self) -> "SignalEngineConfig":
         # a + b = 1.0

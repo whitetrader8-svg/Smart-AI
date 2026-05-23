@@ -1272,14 +1272,18 @@ class TestThresholdAndDedup:
             _ob_bull_event(), current_price=Decimal("105"), current_atr=Decimal("5")
         )
         assert isinstance(r1, TradingSignal)
-        # Second event same minute → same idempotency_key → DEDUP_DUPLICATE
+        # Second event same structure → caught by preflight (Iter 6.5 fast path)
+        # or full dedup if preflight is disabled.
         r2 = await engine.process_event(
             _ob_bull_event(minute=2),  # different event_id, same structure
             current_price=Decimal("105"),
             current_atr=Decimal("5"),
         )
         assert isinstance(r2, NoTradeRecord)
-        assert r2.reason == NoTradeReason.DEDUP_DUPLICATE
+        assert r2.reason in (
+            NoTradeReason.DEDUP_DUPLICATE_PREFLIGHT,
+            NoTradeReason.DEDUP_DUPLICATE,
+        )
 
     async def test_idempotency_key_deterministic(self) -> None:
         engine, memory, _ = await _make_engine()
@@ -1327,7 +1331,8 @@ class TestThresholdAndDedup:
             _ob_bull_event(), current_price=Decimal("105"), current_atr=Decimal("5")
         )
         assert isinstance(r1, TradingSignal)
-        # Second emission attempt — same structure → blocked
+        # Second emission attempt — same structure → blocked.  With Iter 6.5
+        # preflight enabled, this is now caught on the fast path.
         r2 = await engine.process_event(
             _ob_bull_event(minute=10),
             current_price=Decimal("105"),
@@ -1335,6 +1340,7 @@ class TestThresholdAndDedup:
         )
         assert isinstance(r2, NoTradeRecord)
         assert r2.reason in (
+            NoTradeReason.DEDUP_DUPLICATE_PREFLIGHT,
             NoTradeReason.DEDUP_DUPLICATE,
             NoTradeReason.DEDUP_WINDOW,
         )
@@ -1691,3 +1697,436 @@ async def test_hypothesis_two_layer_dedup_at_most_one_signal(
     signals = [r for r in results if isinstance(r, TradingSignal)]
     # Exactly one signal regardless of how many triggers we fired
     assert len(signals) == 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Group 10 — Iter 6.5: O(1) memory lookup
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestO1MemoryLookup:
+    async def test_get_structure_returns_view_by_id(self) -> None:
+        _, memory, _ = await _make_engine()
+        _seed_ob_bull(memory, ob_id="OB:abc")
+        result = await memory.get_structure("OB:abc")
+        assert result is not None
+        assert result.structure_id == "OB:abc"
+
+    async def test_get_structure_returns_none_when_missing(self) -> None:
+        _, memory, _ = await _make_engine()
+        result = await memory.get_structure("OB:does_not_exist")
+        assert result is None
+
+    async def test_get_structure_returns_none_after_eviction(self) -> None:
+        _, memory, _ = await _make_engine()
+        _seed_ob_bull(memory, ob_id="OB:ephemeral")
+        # Simulate eviction (mitigation)
+        memory._cache._structures.pop("OB:ephemeral", None)
+        result = await memory.get_structure("OB:ephemeral")
+        assert result is None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Group 11 — Iter 6.5: HTF cache (TTL)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestHtfCache:
+    async def test_first_call_is_cache_miss(self) -> None:
+        engine, memory, _ = await _make_engine()
+        await memory.apply(_bos_bull_event(tf="4h"))
+        _seed_ob_bull(memory)
+        await engine.process_event(
+            _ob_bull_event(), current_price=Decimal("105"), current_atr=Decimal("5")
+        )
+        s = engine.stats
+        assert s.htf_cache_misses == 1
+        assert s.htf_cache_hits == 0
+
+    async def test_second_call_within_ttl_is_cache_hit(self) -> None:
+        engine, memory, _ = await _make_engine()
+        await memory.apply(_bos_bull_event(tf="4h"))
+        _seed_ob_bull(memory, ob_id="OB:A")
+        _seed_ob_bull(memory, ob_id="OB:B")
+        await engine.process_event(
+            _ob_bull_event(ob_id="OB:A"),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        await engine.process_event(
+            _ob_bull_event(ob_id="OB:B", minute=5),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        s = engine.stats
+        assert s.htf_cache_hits >= 1
+        assert s.htf_cache_misses == 1
+
+    async def test_cache_miss_after_ttl_expired(self) -> None:
+        engine, memory, holder = await _make_engine()
+        await memory.apply(_bos_bull_event(tf="4h"))
+        _seed_ob_bull(memory, ob_id="OB:A")
+        _seed_ob_bull(memory, ob_id="OB:B")
+        await engine.process_event(
+            _ob_bull_event(ob_id="OB:A"),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        # 4h TTL → advance 5h to expire
+        holder[0] = _NOW + timedelta(hours=5)
+        await engine.process_event(
+            _ob_bull_event(ob_id="OB:B", minute=1),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        s = engine.stats
+        assert s.htf_cache_misses == 2  # both calls re-fetched
+
+    async def test_unknown_timeframe_returns_range_not_cached(self) -> None:
+        cfg = _cfg(htf_alignment_map={})
+        engine, memory, _ = await _make_engine(config=cfg)
+        _seed_ob_bull(memory)
+        await engine.process_event(
+            _ob_bull_event(), current_price=Decimal("105"), current_atr=Decimal("5")
+        )
+        # Unknown HTF → RANGE returned, no cache write
+        s = engine.stats
+        assert s.htf_cache_misses == 0
+        assert s.htf_cache_hits == 0
+
+    async def test_cache_ttl_override_honoured(self) -> None:
+        cfg = _cfg(htf_cache_ttl_override_seconds=60)  # 1 min override
+        engine, memory, holder = await _make_engine(config=cfg)
+        await memory.apply(_bos_bull_event(tf="4h"))
+        _seed_ob_bull(memory, ob_id="OB:A")
+        _seed_ob_bull(memory, ob_id="OB:B")
+        await engine.process_event(
+            _ob_bull_event(ob_id="OB:A"),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        # Advance 2 minutes — past override
+        holder[0] = _NOW + timedelta(minutes=2)
+        await engine.process_event(
+            _ob_bull_event(ob_id="OB:B", minute=1),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        s = engine.stats
+        assert s.htf_cache_misses == 2  # override expired
+
+    async def test_cache_disabled_no_cache_writes(self) -> None:
+        cfg = _cfg(enable_htf_cache=False)
+        engine, memory, _ = await _make_engine(config=cfg)
+        await memory.apply(_bos_bull_event(tf="4h"))
+        _seed_ob_bull(memory, ob_id="OB:A")
+        _seed_ob_bull(memory, ob_id="OB:B")
+        await engine.process_event(
+            _ob_bull_event(ob_id="OB:A"),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        await engine.process_event(
+            _ob_bull_event(ob_id="OB:B", minute=5),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        s = engine.stats
+        # No cache hits OR misses — bypass entirely
+        assert s.htf_cache_hits == 0
+        assert s.htf_cache_misses == 0
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Group 12 — Iter 6.5: Preflight dedup ring
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestPreflightDedup:
+    async def test_preflight_blocks_second_emit_same_key(self) -> None:
+        engine, memory, _ = await _make_engine()
+        _seed_ob_bull(memory)
+        r1 = await engine.process_event(
+            _ob_bull_event(), current_price=Decimal("105"), current_atr=Decimal("5")
+        )
+        r2 = await engine.process_event(
+            _ob_bull_event(minute=2),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        assert isinstance(r1, TradingSignal)
+        assert isinstance(r2, NoTradeRecord)
+        assert r2.reason == NoTradeReason.DEDUP_DUPLICATE_PREFLIGHT
+
+    async def test_preflight_reason_distinguishable(self) -> None:
+        engine, memory, _ = await _make_engine()
+        _seed_ob_bull(memory)
+        await engine.process_event(
+            _ob_bull_event(), current_price=Decimal("105"), current_atr=Decimal("5")
+        )
+        r2 = await engine.process_event(
+            _ob_bull_event(minute=2),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        assert isinstance(r2, NoTradeRecord)
+        assert r2.reason.value == "DEDUP_DUPLICATE_PREFLIGHT"
+
+    async def test_preflight_no_features_in_record(self) -> None:
+        """Audit-trail contract: preflight skips features/setup intentionally."""
+        engine, memory, _ = await _make_engine()
+        _seed_ob_bull(memory)
+        await engine.process_event(
+            _ob_bull_event(), current_price=Decimal("105"), current_atr=Decimal("5")
+        )
+        r2 = await engine.process_event(
+            _ob_bull_event(minute=2),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        assert isinstance(r2, NoTradeRecord)
+        assert r2.features is None
+        assert r2.setup is None
+        # Minimal audit in details
+        assert r2.details["preflight_hit"] is True
+        assert "preflight_key" in r2.details
+        assert "ring_size_at_hit" in r2.details
+
+    async def test_preflight_disabled_falls_back_to_full_dedup(self) -> None:
+        cfg = _cfg(enable_preflight_dedup=False)
+        engine, memory, _ = await _make_engine(config=cfg)
+        _seed_ob_bull(memory)
+        await engine.process_event(
+            _ob_bull_event(), current_price=Decimal("105"), current_atr=Decimal("5")
+        )
+        r2 = await engine.process_event(
+            _ob_bull_event(minute=2),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        assert isinstance(r2, NoTradeRecord)
+        # Falls through to slow path → DEDUP_DUPLICATE (memory side)
+        assert r2.reason == NoTradeReason.DEDUP_DUPLICATE
+
+    async def test_preflight_ring_bounded(self) -> None:
+        """FIFO eviction at buffer_size."""
+        cfg = _cfg(preflight_dedup_buffer_size=10)
+        engine, memory, _ = await _make_engine(config=cfg)
+        # Emit 15 distinct structures — ring should retain only last 10
+        for i in range(15):
+            _seed_ob_bull(memory, ob_id=f"OB:{i}")
+            await engine.process_event(
+                _ob_bull_event(ob_id=f"OB:{i}", minute=i),
+                current_price=Decimal("105"),
+                current_atr=Decimal("5"),
+            )
+        assert len(engine._emitted_keys) == 10
+
+    async def test_preflight_different_keys_both_emit(self) -> None:
+        engine, memory, _ = await _make_engine()
+        _seed_ob_bull(memory, ob_id="OB:A")
+        _seed_ob_bull(memory, ob_id="OB:B")
+        r1 = await engine.process_event(
+            _ob_bull_event(ob_id="OB:A"),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        r2 = await engine.process_event(
+            _ob_bull_event(ob_id="OB:B", minute=5),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        assert isinstance(r1, TradingSignal)
+        assert isinstance(r2, TradingSignal)
+
+    async def test_preflight_records_after_emit(self) -> None:
+        engine, memory, _ = await _make_engine()
+        _seed_ob_bull(memory)
+        assert len(engine._emitted_keys) == 0
+        await engine.process_event(
+            _ob_bull_event(), current_price=Decimal("105"), current_atr=Decimal("5")
+        )
+        assert len(engine._emitted_keys) == 1
+
+    async def test_preflight_stats_incremented(self) -> None:
+        engine, memory, _ = await _make_engine()
+        _seed_ob_bull(memory)
+        await engine.process_event(
+            _ob_bull_event(), current_price=Decimal("105"), current_atr=Decimal("5")
+        )
+        await engine.process_event(
+            _ob_bull_event(minute=2),
+            current_price=Decimal("105"),
+            current_atr=Decimal("5"),
+        )
+        s = engine.stats
+        assert s.preflight_dedup_hits == 1
+        assert s.emitted_signals == 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Group 13 — Iter 6.5: SignalEngineStats observability
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestStats:
+    async def test_initial_stats_all_zero(self) -> None:
+        engine, _, _ = await _make_engine()
+        s = engine.stats
+        assert s.total_events_processed == 0
+        assert s.htf_cache_hits == 0
+        assert s.htf_cache_misses == 0
+        assert s.preflight_dedup_hits == 0
+        assert s.full_dedup_hits == 0
+        assert s.emitted_signals == 0
+
+    async def test_total_events_processed_counted(self) -> None:
+        engine, memory, _ = await _make_engine()
+        _seed_ob_bull(memory)
+        for i in range(5):
+            await engine.process_event(
+                _ob_bull_event(minute=i),
+                current_price=Decimal("105"),
+                current_atr=Decimal("5"),
+            )
+        assert engine.stats.total_events_processed == 5
+
+    async def test_htf_cache_hit_rate(self) -> None:
+        from smc_platform.services.signal_service.signal_engine import SignalEngineStats
+
+        s = SignalEngineStats(
+            total_events_processed=0,
+            htf_cache_hits=80,
+            htf_cache_misses=20,
+            preflight_dedup_hits=0,
+            full_dedup_hits=0,
+            emitted_signals=0,
+        )
+        assert s.htf_cache_hit_rate == Decimal("0.8")
+
+    async def test_htf_cache_hit_rate_zero_when_no_lookups(self) -> None:
+        engine, _, _ = await _make_engine()
+        assert engine.stats.htf_cache_hit_rate == Decimal("0")
+
+    async def test_preflight_efficiency(self) -> None:
+        from smc_platform.services.signal_service.signal_engine import SignalEngineStats
+
+        s = SignalEngineStats(
+            total_events_processed=0,
+            htf_cache_hits=0,
+            htf_cache_misses=0,
+            preflight_dedup_hits=95,
+            full_dedup_hits=5,
+            emitted_signals=0,
+        )
+        assert s.preflight_efficiency == Decimal("0.95")
+
+    async def test_preflight_efficiency_zero_when_no_dedup(self) -> None:
+        engine, _, _ = await _make_engine()
+        assert engine.stats.preflight_efficiency == Decimal("0")
+
+    async def test_reset_stats_zeroes_counters(self) -> None:
+        engine, memory, _ = await _make_engine()
+        _seed_ob_bull(memory)
+        await engine.process_event(
+            _ob_bull_event(), current_price=Decimal("105"), current_atr=Decimal("5")
+        )
+        assert engine.stats.total_events_processed == 1
+        await engine.reset_stats()
+        assert engine.stats.total_events_processed == 0
+        assert engine.stats.emitted_signals == 0
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Group 14 — Iter 6.5: Concurrent safety (the critical regression test)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestConcurrentSafety:
+    async def test_1000_concurrent_calls_exactly_one_emit(self) -> None:
+        """1000 concurrent process_event for the same event → exactly 1 signal,
+        999 deduped (mix of PREFLIGHT / DUPLICATE depending on the race)."""
+        engine, memory, _ = await _make_engine()
+        _seed_ob_bull(memory)
+        # Pre-build the event once (immutable)
+        ev = _ob_bull_event()
+        tasks = [
+            engine.process_event(ev, current_price=Decimal("105"), current_atr=Decimal("5"))
+            for _ in range(1000)
+        ]
+        results = await asyncio.gather(*tasks)
+        emitted = [r for r in results if isinstance(r, TradingSignal)]
+        no_trades = [r for r in results if isinstance(r, NoTradeRecord)]
+        assert len(emitted) == 1
+        assert len(no_trades) == 999
+        # Every rejection must be a dedup reason
+        for r in no_trades:
+            assert r.reason in {
+                NoTradeReason.DEDUP_DUPLICATE_PREFLIGHT,
+                NoTradeReason.DEDUP_DUPLICATE,
+            }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Group 15 — Iter 6.5: Property tests
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+@settings(max_examples=100, suppress_health_check=_HEALTH)
+@given(
+    st.builds(
+        lambda atr_int, price_int: (
+            Decimal(atr_int) / Decimal("10"),
+            Decimal(price_int) / Decimal("10"),
+        ),
+        atr_int=st.integers(min_value=10, max_value=300),
+        price_int=st.integers(min_value=900, max_value=1200),
+    )
+)
+async def test_hypothesis_preflight_key_equals_final_idempotency_key(
+    atr_price: tuple[Decimal, Decimal],
+) -> None:
+    """Critical invariant: the preflight key computed before ``build_setup``
+    must equal the final ``TradingSignal.idempotency_key`` for every emit.
+
+    If violated → preflight would let legitimate-looking dedup events through.
+    """
+    atr, price = atr_price
+    engine, memory, _ = await _make_engine()
+    _seed_ob_bull(memory)
+    # Compute candidate manually (mirror pipeline)
+    structure = await memory.get_structure("OB:1")
+    assert structure is not None
+    formed_at_ns = int(structure.created_at.timestamp() * 1_000_000_000)
+    expected_preflight_key = f"LONG:OB:1:{formed_at_ns}"
+
+    result = await engine.process_event(_ob_bull_event(), current_price=price, current_atr=atr)
+    if isinstance(result, TradingSignal):
+        assert result.idempotency_key == expected_preflight_key
+
+
+@settings(max_examples=100, suppress_health_check=_HEALTH)
+@given(
+    st.builds(
+        lambda atr_int: Decimal(atr_int) / Decimal("10"),
+        atr_int=st.integers(min_value=10, max_value=200),
+    )
+)
+async def test_hypothesis_preflight_and_full_dedup_same_outcome(atr: Decimal) -> None:
+    """Property: enabling vs disabling preflight must give the same emit/no-emit
+    verdict for identical inputs (different reason codes are fine).
+    """
+    # Engine A: preflight ON (default)
+    e_a, m_a, _ = await _make_engine()
+    _seed_ob_bull(m_a)
+    # Engine B: preflight OFF
+    cfg_b = _cfg(enable_preflight_dedup=False)
+    e_b, m_b, _ = await _make_engine(config=cfg_b)
+    _seed_ob_bull(m_b)
+
+    for i in range(3):
+        ev = _ob_bull_event(minute=i)
+        r_a = await e_a.process_event(ev, current_price=Decimal("105"), current_atr=atr)
+        r_b = await e_b.process_event(ev, current_price=Decimal("105"), current_atr=atr)
+        # Same outcome class
+        assert isinstance(r_a, TradingSignal) == isinstance(r_b, TradingSignal)

@@ -1,33 +1,47 @@
 """Main ``SignalEngine`` orchestrator — full pipeline from event to outcome.
 
-Pipeline (Iteration 6)
-----------------------
+Pipeline (Iteration 6.5)
+------------------------
 1. Track sweeps (always — regardless of trigger status).
 2. Relevance filter: triggering_events whitelist.
-3. Look up structure in Structure Memory.
-4. Build setup (entry / SL / TP / RR).
-5. Compute features (impulse / age / distance / HTF alignment / confluence).
-6. Apply hard filters (RR / session / news / HTF if required).
-7. Compute rule_based_score and final_score.
-8. Threshold check.
-9. Dedup check via ``StructureMemory.dedup_signal`` (idempotency_key + window).
-10. Emit ``TradingSignal`` or return ``NoTradeRecord``.
+3. Look up structure in Structure Memory via O(1) ``get_structure``.
+4. **Preflight dedup** — check candidate idempotency_key against in-engine ring
+   buffer; fast-reject duplicates before any further work.
+5. Build setup (entry / SL / TP / RR).
+6. Compute features (impulse / age / distance / HTF alignment / confluence).
+   - HTF trend served from TTL cache on hit, fetched from memory on miss.
+7. Apply hard filters (RR / session / news / HTF if required).
+8. Compute rule_based_score and final_score.
+9. Threshold check.
+10. Full dedup via ``StructureMemory.dedup_signal``.
+11. Emit ``TradingSignal``, record into preflight ring, return.
 
-Design notes
-------------
-- ``dedup_signal`` runs at the *end* of the pipeline — that means rejected
-  signals pay the cost of features/filters/scoring.  This is intentional for
-  Iteration 6: the audit trail (``NoTradeRecord.features`` / ``.setup``) needs
-  those intermediate results.  Future optimization: pre-check dedup against
-  recently-emitted ``(structure_id, direction)`` keys.
-- Performance breakdown is recorded in milliseconds per pipeline stage and
-  embedded in every result.  Use ``processing_breakdown`` to localise CI
-  regressions.
+Concurrency model
+-----------------
+``_state_lock`` (asyncio.Lock) guards three mutable structures shared between
+concurrent ``process_event`` invocations on the same engine:
+  - ``_htf_cache``        — TTL-keyed dict of cached HTF trends
+  - ``_emitted_keys``     — FIFO ring of recently-emitted idempotency keys
+  - ``_stats``            — observability counters
+
+The lock is **never held across awaits on memory/news** — only around
+in-memory state mutations.  This preserves concurrency for the bulk of the
+pipeline while preventing races on the shared state.
+
+Performance trade-offs
+----------------------
+- ``dedup_signal`` (the slow path) still runs at the *end* of the pipeline
+  so that rejected signals carry features/setup audit data.  Preflight dedup
+  is the *fast path* — it intentionally returns a ``NoTradeRecord`` *without*
+  features/setup because the first emission of that key has already been
+  audited.  ``details`` carries minimal preflight context for debugging.
 """
 
-from collections import deque
+import asyncio
+from collections import OrderedDict, deque
 from collections.abc import Callable
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import perf_counter
 from typing import Any
@@ -49,11 +63,14 @@ from smc_platform.services.signal_service.smc.events import (
     SMCEvent,
 )
 from smc_platform.shared.domain.enums import Trend
+from smc_platform.shared.validators.timeframe import Timeframe
 
 from .config import SignalEngineConfig
 from .dto import (
+    DirectionLiteral,
     NoTradeReason,
     NoTradeRecord,
+    SignalEngineStats,
     SignalFeatures,
     SignalSetup,
     TradingSignal,
@@ -81,6 +98,19 @@ def _now_utc() -> datetime:  # pragma: no cover — default clock factory
     return datetime.now(UTC)
 
 
+@dataclass(frozen=True)
+class _CachedTrend:
+    """In-engine HTF trend cache entry.
+
+    ``cached_at`` is retained separately from ``valid_until`` for observability:
+    log lines can report "served from cache for N seconds" for TTL tuning.
+    """
+
+    trend: Trend
+    cached_at: datetime
+    valid_until: datetime
+
+
 class SignalEngine:
     """Signal Engine — pipeline orchestrator with DI for News and Memory."""
 
@@ -100,11 +130,44 @@ class SignalEngine:
         # Bounded sweep tracker — (formed_at, timeframe) tuples for confluence
         self._recent_sweeps: deque[tuple[datetime, str]] = deque(maxlen=200)
 
+        # ── Iteration 6.5 — perf state (guarded by ``_state_lock``) ───────────
+        self._state_lock = asyncio.Lock()
+        self._htf_cache: dict[str, _CachedTrend] = {}
+        # FIFO ring of recently-emitted idempotency keys (OrderedDict → O(1)
+        # membership + ordered eviction).
+        self._emitted_keys: OrderedDict[str, None] = OrderedDict()
+        self._stats: dict[str, int] = {
+            "total_events_processed": 0,
+            "htf_cache_hits": 0,
+            "htf_cache_misses": 0,
+            "preflight_dedup_hits": 0,
+            "full_dedup_hits": 0,
+            "emitted_signals": 0,
+        }
+
     # ── Public API ────────────────────────────────────────────────────────────
 
     @property
     def symbol(self) -> str:
         return self._symbol
+
+    @property
+    def stats(self) -> SignalEngineStats:
+        """Return a frozen snapshot of engine observability counters."""
+        return SignalEngineStats(
+            total_events_processed=self._stats["total_events_processed"],
+            htf_cache_hits=self._stats["htf_cache_hits"],
+            htf_cache_misses=self._stats["htf_cache_misses"],
+            preflight_dedup_hits=self._stats["preflight_dedup_hits"],
+            full_dedup_hits=self._stats["full_dedup_hits"],
+            emitted_signals=self._stats["emitted_signals"],
+        )
+
+    async def reset_stats(self) -> None:
+        """Zero out all observability counters.  Engine state is preserved."""
+        async with self._state_lock:
+            for key in self._stats:
+                self._stats[key] = 0
 
     async def process_event(
         self,
@@ -127,6 +190,9 @@ class SignalEngine:
         pipeline_start = perf_counter()
         breakdown: dict[str, Decimal] = {}
 
+        async with self._state_lock:
+            self._stats["total_events_processed"] += 1
+
         # Stage A — track sweep events (always, regardless of trigger status)
         if isinstance(event, _SWEEP_EVENTS):
             self._recent_sweeps.append((event.formed_at, event.timeframe))
@@ -145,11 +211,10 @@ class SignalEngine:
             )
         self._record_ms(breakdown, "relevance", t0)
 
-        # Stage 2 — locate the structure in memory
+        # Stage 2 — locate the structure in memory via O(1) get_structure
         t0 = perf_counter()
         structure_id = self._derive_structure_id(event)
-        structures = await self._memory.query(StructureQuery(symbol=self._symbol))
-        structure = next((s for s in structures if s.structure_id == structure_id), None)
+        structure = await self._memory.get_structure(structure_id)
         self._record_ms(breakdown, "memory_lookup", t0)
         if structure is None:
             return self._no_trade(
@@ -160,6 +225,39 @@ class SignalEngine:
                 pipeline_start=pipeline_start,
                 breakdown=breakdown,
             )
+
+        # Stage 2.5 — preflight dedup (Iter 6.5 fast path)
+        #
+        # We compute the *candidate* idempotency_key from the structure's
+        # created_at (the canonical "formed_at_bar" timestamp) and the direction
+        # derived from the event type.  This must equal the final
+        # ``TradingSignal.idempotency_key`` — invariant enforced by property test
+        # ``test_preflight_key_equals_final_idempotency_key``.
+        candidate_direction = self._direction_from_event(event)
+        formed_at_ns = int(structure.created_at.timestamp() * 1_000_000_000)
+        candidate_key = f"{candidate_direction}:{structure_id}:{formed_at_ns}"
+
+        if self._config.enable_preflight_dedup:
+            t0 = perf_counter()
+            async with self._state_lock:
+                hit = candidate_key in self._emitted_keys
+                ring_size = len(self._emitted_keys)
+            self._record_ms(breakdown, "preflight_dedup", t0)
+            if hit:
+                async with self._state_lock:
+                    self._stats["preflight_dedup_hits"] += 1
+                return self._no_trade(
+                    reason=NoTradeReason.DEDUP_DUPLICATE_PREFLIGHT,
+                    event=event,
+                    structure_id=structure_id,
+                    details={
+                        "preflight_hit": True,
+                        "preflight_key": candidate_key,
+                        "ring_size_at_hit": ring_size,
+                    },
+                    pipeline_start=pipeline_start,
+                    breakdown=breakdown,
+                )
 
         # Stage 3 — build setup
         t0 = perf_counter()
@@ -177,7 +275,7 @@ class SignalEngine:
 
         # Stage 4 — features (HTF trend + confluence queries against memory)
         t0 = perf_counter()
-        htf_trend = await self._htf_trend(setup.timeframe, setup.direction)
+        htf_trend = await self._htf_trend(setup.timeframe)
         fvg_in_zone = await self._fvg_present_in_zone(setup)
         sweep_recent = self._sweep_within_lookback(setup.timeframe, self._clock())
         features = extract_features(
@@ -240,10 +338,11 @@ class SignalEngine:
                 features=features,
             )
 
-        # Stage 8 — dedup (idempotency_key + time-window)
+        # Stage 8 — full dedup (idempotency_key + time-window).
+        # ``idempotency_key`` is guaranteed to equal ``candidate_key`` from the
+        # preflight stage — see ``test_preflight_key_equals_final_idempotency_key``.
+        idempotency_key = candidate_key
         t0 = perf_counter()
-        formed_at_ns = int(setup.formed_at.timestamp() * 1_000_000_000)
-        idempotency_key = f"{setup.direction}:{structure_id}:{formed_at_ns}"
         dedup_resp = await self._memory.dedup_signal(
             SignalDedupRequest(
                 structure_id=structure_id,
@@ -260,6 +359,8 @@ class SignalEngine:
                 if dedup_resp.reason == "idempotency_key_duplicate"
                 else NoTradeReason.DEDUP_WINDOW
             )
+            async with self._state_lock:
+                self._stats["full_dedup_hits"] += 1
             return self._no_trade(
                 reason=reason,
                 event=event,
@@ -271,7 +372,7 @@ class SignalEngine:
                 features=features,
             )
 
-        # Stage 9 — emit
+        # Stage 9 — emit + record into preflight ring
         signal_id = f"SIG:{setup.direction}:{structure_id}:{formed_at_ns}"
         now = self._clock()
         total_ms = self._elapsed_ms(pipeline_start)
@@ -295,6 +396,12 @@ class SignalEngine:
             processing_time_ms=total_ms,
             processing_breakdown=dict(breakdown),
         )
+        # Record into preflight ring + bump emit counter under lock
+        async with self._state_lock:
+            self._emitted_keys[idempotency_key] = None
+            while len(self._emitted_keys) > self._config.preflight_dedup_buffer_size:
+                self._emitted_keys.popitem(last=False)
+            self._stats["emitted_signals"] += 1
         log.info(
             "signal_emitted",
             symbol=self._symbol,
@@ -316,11 +423,49 @@ class SignalEngine:
         # FVG events use fvg_id (only reachable when whitelisted)
         return getattr(event, "fvg_id", "")
 
-    async def _htf_trend(self, timeframe: str, direction: str) -> Trend:
+    @staticmethod
+    def _direction_from_event(event: SMCEvent) -> DirectionLiteral:
+        """Direction implied by event type — used for preflight idempotency key.
+
+        Must match the direction that ``build_setup`` will assign downstream.
+        """
+        et = event.event_type
+        if et in ("OB_BULL", "IFVG_BULL", "FVG_BULL"):
+            return "LONG"
+        # OB_BEAR, IFVG_BEAR, FVG_BEAR — the only remaining triggering event_types
+        return "SHORT"
+
+    async def _htf_trend(self, timeframe: str) -> Trend:
         htf = self._config.get_htf_for(timeframe)
         if htf is None:
+            # No HTF mapping → no alignment check.  Not cached: RANGE is a
+            # sentinel meaning "no lookup", not a real trend value.
             return Trend.RANGE
-        return await self._memory.get_trend_context(htf)
+
+        now = self._clock()
+
+        if self._config.enable_htf_cache:
+            # Fast path — try cache first
+            async with self._state_lock:
+                cached = self._htf_cache.get(htf)
+                if cached is not None and cached.valid_until > now:
+                    self._stats["htf_cache_hits"] += 1
+                    return cached.trend
+
+        # Cache miss — fetch outside the lock (memory call may be slow)
+        trend = await self._memory.get_trend_context(htf)
+
+        if self._config.enable_htf_cache:
+            ttl_seconds = self._config.htf_cache_ttl_override_seconds or Timeframe.to_seconds(htf)
+            async with self._state_lock:
+                # Always overwrite — most recent fetch wins
+                self._htf_cache[htf] = _CachedTrend(
+                    trend=trend,
+                    cached_at=now,
+                    valid_until=now + timedelta(seconds=ttl_seconds),
+                )
+                self._stats["htf_cache_misses"] += 1
+        return trend
 
     async def _fvg_present_in_zone(self, setup: SignalSetup) -> bool:
         lo = min(setup.entry, setup.stop_loss, setup.take_profit)

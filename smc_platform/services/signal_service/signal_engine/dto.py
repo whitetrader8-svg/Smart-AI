@@ -82,6 +82,7 @@ class NoTradeReason(StrEnum):
     SCORE_BELOW_THRESHOLD = "SCORE_BELOW_THRESHOLD"
     HTF_TREND_MISALIGNED = "HTF_TREND_MISALIGNED"
     DEDUP_DUPLICATE = "DEDUP_DUPLICATE"
+    DEDUP_DUPLICATE_PREFLIGHT = "DEDUP_DUPLICATE_PREFLIGHT"
     DEDUP_WINDOW = "DEDUP_WINDOW"
 
 
@@ -106,3 +107,40 @@ class NoTradeRecord(BaseModel, frozen=True):
     # Performance telemetry
     processing_time_ms: Decimal
     processing_breakdown: dict[str, Decimal] = Field(default_factory=dict)
+
+
+class SignalEngineStats(BaseModel, frozen=True):
+    """Aggregate observability stats for one ``SignalEngine`` instance.
+
+    Returned by ``SignalEngine.stats`` as a snapshot.  All counters are
+    monotonically non-decreasing for the engine's lifetime (reset only on
+    explicit ``reset_stats()``).
+    """
+
+    total_events_processed: int
+    htf_cache_hits: int
+    htf_cache_misses: int
+    preflight_dedup_hits: int
+    full_dedup_hits: int
+    emitted_signals: int
+
+    @property
+    def htf_cache_hit_rate(self) -> Decimal:
+        """Cache hits / total HTF lookups in ``[0.0, 1.0]``.  ``0`` if no lookups."""
+        total = self.htf_cache_hits + self.htf_cache_misses
+        if total == 0:
+            return Decimal("0")
+        return Decimal(self.htf_cache_hits) / Decimal(total)
+
+    @property
+    def preflight_efficiency(self) -> Decimal:
+        """Share of duplicates caught by the fast path: PREFLIGHT / (PREFLIGHT + FULL).
+
+        Healthy: > 0.9.  Falling below 0.5 indicates the ring buffer is undersized
+        for the workload or there are concurrent writes bypassing the ring.
+        Returns ``0`` if no duplicates have been seen yet.
+        """
+        total = self.preflight_dedup_hits + self.full_dedup_hits
+        if total == 0:
+            return Decimal("0")
+        return Decimal(self.preflight_dedup_hits) / Decimal(total)
