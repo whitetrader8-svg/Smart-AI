@@ -12,6 +12,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -1064,6 +1065,58 @@ class TestCachePerformance:
         # Hard upper bound — generous for CI variance
         assert elapsed < 0.5, f"Query too slow: {elapsed:.3f}s"
 
+    async def test_query_latency_typical_payload_under_1ms(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Typical-size queries (≤ 100 active structures) must complete in < 1ms.
+
+        Measures the median of 1000 query iterations to filter out noise from
+        GC, scheduling, and timer resolution.
+        """
+        import statistics
+        import time
+
+        mem, _ = await _make_memory()
+        # Realistic active state: mix of OBs / FVGs / liquidity, ~50 total
+        for i in range(20):
+            await mem.apply(_ob_bull(i, ob_id=f"OB:{i}"))
+        for i in range(20):
+            await mem.apply(_fvg_bull(100 + i, fvg_id=f"FVG:{i}"))
+        for i in range(10):
+            await mem.apply(_swing_high(200 + i))
+
+        q = StructureQuery(symbol=_SYM, timeframe=_TF, active_only=True)
+
+        # Warm-up — primes any lazy state
+        for _ in range(50):
+            await mem.query(q)
+
+        # Measure 1000 queries
+        samples_ns: list[int] = []
+        for _ in range(1000):
+            t0 = time.perf_counter_ns()
+            await mem.query(q)
+            samples_ns.append(time.perf_counter_ns() - t0)
+
+        median_us = statistics.median(samples_ns) / 1000
+        p95_us = sorted(samples_ns)[int(len(samples_ns) * 0.95)] / 1000
+        p99_us = sorted(samples_ns)[int(len(samples_ns) * 0.99)] / 1000
+        mean_us = statistics.mean(samples_ns) / 1000
+
+        with capsys.disabled():
+            print(
+                f"\n  Typical query (50 structures, 1000 iters):\n"
+                f"    mean   = {mean_us:.1f} µs\n"
+                f"    median = {median_us:.1f} µs\n"
+                f"    p95    = {p95_us:.1f} µs\n"
+                f"    p99    = {p99_us:.1f} µs"
+            )
+
+        # Hard contract: median < 1ms (1000 µs)
+        assert median_us < 1000, f"Median {median_us:.1f}µs exceeds 1ms"
+        # p99 should also be well-bounded
+        assert p99_us < 5000, f"p99 {p99_us:.1f}µs exceeds 5ms"
+
     async def test_query_filter_does_not_mutate_cache(self) -> None:
         mem, _ = await _make_memory()
         await mem.apply(_ob_bull(1))
@@ -1239,9 +1292,25 @@ class TestRepositoryAbstraction:
     max_examples=100,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture],
 )
-@given(st.lists(st.integers(min_value=0, max_value=999), min_size=5, max_size=30, unique=True))
+@given(
+    st.builds(
+        lambda seed, count: [seed] * count,
+        seed=st.integers(min_value=0, max_value=999),
+        count=st.integers(min_value=5, max_value=30),
+    )
+)
 async def test_hypothesis_apply_idempotency_n_times(indices: list[int]) -> None:
-    """apply(e) called N times returns True once, False (N-1) times."""
+    """apply(e) called N times returns True once, False (N-1) times.
+
+    Strategy notes:
+    - Uses ``st.builds(...)`` to construct the list directly from two scalar
+      strategies (seed + count) — no filter retries, no rejection-based
+      uniqueness.  The test only depends on ``indices[0]`` (event identity)
+      and ``len(indices)`` (apply count); uniqueness of the elements was an
+      incidental constraint that ``st.lists(unique=True)`` enforced via
+      filter, generating ~73-90 invalid examples per run.
+    - With ``builds`` every generated example is valid by construction.
+    """
     repo = InMemoryRepository()
     mem = StructureMemory(_SYM, _config(snapshot_n=99999), repo)
     await mem.initialize()
@@ -1276,7 +1345,7 @@ async def test_hypothesis_snapshot_round_trip(indices: list[int]) -> None:
 
 
 @settings(
-    max_examples=50,
+    max_examples=100,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture],
 )
 @given(
