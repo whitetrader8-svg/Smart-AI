@@ -221,6 +221,151 @@ class TestInitialization:
         with pytest.raises(ValidationError):
             snap.symbol = "X"  # type: ignore[misc]
 
+    def test_snapshot_round_trip_with_swings(self) -> None:
+        """Restore must rebuild last_swing_high / last_swing_low from snapshot."""
+        from smc_platform.services.signal_service.smc._models import _InternalSwing
+
+        e = _engine()
+        # Populate both swing levels directly
+        e._state.last_swing_high = _InternalSwing(
+            is_high=True,
+            price=Decimal("123.45"),
+            timestamp=_BASE + timedelta(hours=5),
+            window_index=5,
+        )
+        e._state.last_swing_low = _InternalSwing(
+            is_high=False,
+            price=Decimal("98.76"),
+            timestamp=_BASE + timedelta(hours=3),
+            window_index=3,
+        )
+
+        snap = e.get_state_snapshot()
+        e2 = _engine()
+        e2.restore_state(snap)
+
+        assert e2.state.last_swing_high is not None
+        assert e2.state.last_swing_high.price == Decimal("123.45")
+        assert e2.state.last_swing_high.timestamp == _BASE + timedelta(hours=5)
+        assert e2.state.last_swing_high.window_index == 5
+        assert e2.state.last_swing_high.is_high is True
+
+        assert e2.state.last_swing_low is not None
+        assert e2.state.last_swing_low.price == Decimal("98.76")
+        assert e2.state.last_swing_low.timestamp == _BASE + timedelta(hours=3)
+        assert e2.state.last_swing_low.window_index == 3
+        assert e2.state.last_swing_low.is_high is False
+
+    def test_snapshot_round_trip_with_order_blocks(self) -> None:
+        """Round-trip with active OBs exercises _ob_to_dict / _ob_from_dict."""
+        from smc_platform.services.signal_service.smc._models import _ActiveOB
+
+        e = _engine()
+        ob_bull = _ActiveOB(
+            ob_id="OB_BULL:BTCUSDT:1h:1700000000000000000",
+            is_bull=True,
+            window_index=7,
+            timestamp=_BASE + timedelta(hours=7),
+            ob_high=Decimal("110.50"),
+            ob_low=Decimal("108.25"),
+            open_price=Decimal("109.75"),
+            atr_at_formation=Decimal("2.50"),
+            impulse=Decimal("5.75"),
+            impulse_atr_ratio=Decimal("2.30"),
+            originated_bos_id="BOS_BULL:BTCUSDT:1h:1700000000000000000",
+        )
+        ob_bear = _ActiveOB(
+            ob_id="OB_BEAR:BTCUSDT:1h:1700003600000000000",
+            is_bull=False,
+            window_index=12,
+            timestamp=_BASE + timedelta(hours=12),
+            ob_high=Decimal("95.00"),
+            ob_low=Decimal("92.50"),
+            open_price=Decimal("93.25"),
+            atr_at_formation=Decimal("1.80"),
+            impulse=Decimal("4.50"),
+            impulse_atr_ratio=Decimal("2.50"),
+            originated_bos_id="BOS_BEAR:BTCUSDT:1h:1700003600000000000",
+        )
+        e._state.active_order_blocks = [ob_bull, ob_bear]
+
+        snap = e.get_state_snapshot()
+        e2 = _engine()
+        e2.restore_state(snap)
+
+        assert len(e2.state.active_order_blocks) == 2
+        restored_bull = e2.state.active_order_blocks[0]
+        assert restored_bull.ob_id == ob_bull.ob_id
+        assert restored_bull.is_bull is True
+        assert restored_bull.ob_high == Decimal("110.50")
+        assert restored_bull.ob_low == Decimal("108.25")
+        assert restored_bull.open_price == Decimal("109.75")
+        assert restored_bull.atr_at_formation == Decimal("2.50")
+        assert restored_bull.impulse == Decimal("5.75")
+        assert restored_bull.impulse_atr_ratio == Decimal("2.30")
+        assert restored_bull.originated_bos_id == ob_bull.originated_bos_id
+        assert restored_bull.timestamp == ob_bull.timestamp
+
+        restored_bear = e2.state.active_order_blocks[1]
+        assert restored_bear.is_bull is False
+        assert restored_bear.ob_low == Decimal("92.50")
+
+    def test_snapshot_round_trip_with_fvgs(self) -> None:
+        """Round-trip with active FVGs / iFVGs exercises _fvg_to_dict / _fvg_from_dict."""
+        from smc_platform.services.signal_service.smc._models import _ActiveFVG
+
+        e = _engine()
+        fvg_bull = _ActiveFVG(
+            fvg_id="FVG_BULL:BTCUSDT:1h:1700000000000000000",
+            is_bull=True,
+            middle_index=4,
+            timestamp=_BASE + timedelta(hours=4),
+            zone_high=Decimal("107.00"),
+            zone_low=Decimal("105.00"),
+            gap_size=Decimal("2.00"),
+            gap_atr_ratio=Decimal("0.80"),
+            fill_ratio=Decimal("0.25"),
+        )
+        ifvg_bear = _ActiveFVG(
+            fvg_id="IFVG_BEAR:1700003600000000000",
+            is_bull=False,
+            middle_index=9,
+            timestamp=_BASE + timedelta(hours=9),
+            zone_high=Decimal("115.00"),
+            zone_low=Decimal("113.00"),
+            gap_size=Decimal("2.00"),
+            gap_atr_ratio=Decimal("0.75"),
+            fill_ratio=Decimal("1.00"),
+            is_ifvg=True,
+            original_fvg_id="FVG_BULL:BTCUSDT:1h:1700003600000000000",
+        )
+        e._state.active_fvgs = [fvg_bull]
+        e._state.active_ifvgs = [ifvg_bear]
+
+        snap = e.get_state_snapshot()
+        e2 = _engine()
+        e2.restore_state(snap)
+
+        assert len(e2.state.active_fvgs) == 1
+        restored_fvg = e2.state.active_fvgs[0]
+        assert restored_fvg.fvg_id == fvg_bull.fvg_id
+        assert restored_fvg.is_bull is True
+        assert restored_fvg.zone_high == Decimal("107.00")
+        assert restored_fvg.zone_low == Decimal("105.00")
+        assert restored_fvg.gap_size == Decimal("2.00")
+        assert restored_fvg.gap_atr_ratio == Decimal("0.80")
+        assert restored_fvg.fill_ratio == Decimal("0.25")
+        assert restored_fvg.is_ifvg is False
+        assert restored_fvg.original_fvg_id is None
+        assert restored_fvg.timestamp == fvg_bull.timestamp
+
+        assert len(e2.state.active_ifvgs) == 1
+        restored_ifvg = e2.state.active_ifvgs[0]
+        assert restored_ifvg.is_bull is False
+        assert restored_ifvg.is_ifvg is True
+        assert restored_ifvg.original_fvg_id == ifvg_bear.original_fvg_id
+        assert restored_ifvg.fill_ratio == Decimal("1.00")
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Group 2 — Idempotency & Validation (10 tests)
@@ -1786,3 +1931,86 @@ def test_hypothesis_no_future_confirmed_at(indices: list[int]) -> None:
         events.extend(e.process_candle(c))
     for ev in events:
         assert ev.confirmed_at >= ev.formed_at
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Performance benchmark
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _random_walk_candles(n: int, seed: int = 42) -> list[Candle]:
+    """Generate *n* realistic OHLCV candles via a Decimal random walk.
+
+    Uses a fixed seed for reproducibility.  Each candle's OHLC invariants
+    (low ≤ open, close ≤ high) are guaranteed by construction.
+    """
+    import random
+
+    rng = random.Random(seed)
+    candles: list[Candle] = []
+    price = Decimal("100.00")
+    quant = Decimal("0.01")
+    for i in range(n):
+        delta = Decimal(str(round(rng.uniform(-1.0, 1.0), 2)))
+        new_price = max(Decimal("1.00"), price + delta)
+        spread = Decimal(str(round(rng.uniform(0.1, 0.8), 2)))
+        body_hi = max(price, new_price)
+        body_lo = min(price, new_price)
+        high = (body_hi + spread).quantize(quant)
+        low = max(Decimal("0.01"), (body_lo - spread)).quantize(quant)
+        candles.append(
+            Candle(
+                symbol=_SYM,
+                timeframe=_TF,
+                timestamp=_BASE + timedelta(minutes=i),
+                open=price.quantize(quant),
+                high=high,
+                low=low,
+                close=new_price.quantize(quant),
+                volume=Decimal("100"),
+            )
+        )
+        price = new_price
+    return candles
+
+
+def test_performance_10k_candles(capsys: pytest.CaptureFixture[str]) -> None:
+    """Benchmark — process 10,000 candles end-to-end through the full pipeline.
+
+    Default ``SMCConfig`` exercises every detector:
+      - swing_length=5         → 10 high/low comparisons per bar
+      - atr_period=14          → Wilder smoothing
+      - liquidity_sweep_lookback=20 → 20-bar min/max scan per bar
+      - sliding_window_size=200    → window-bounded eviction
+
+    Asserts an upper bound of 30 seconds — well above the expected ~3-5s on
+    modern hardware.  Prints throughput so trends can be tracked over time.
+    """
+    import time
+
+    n = 10_000
+    candles = _random_walk_candles(n)
+
+    engine = SMCEngine(_SYM, _TF)  # default production config
+
+    start = time.perf_counter()
+    all_events: list[SMCEvent] = []
+    for c in candles:
+        all_events.extend(engine.process_candle(c))
+    elapsed = time.perf_counter() - start
+
+    throughput = n / elapsed if elapsed > 0 else float("inf")
+
+    # Use capsys to ensure these appear with `pytest -v -s`
+    with capsys.disabled():
+        print(f"\n  Processed {n:,} candles in {elapsed:.3f}s")
+        print(f"  Throughput: {throughput:,.0f} candles/sec")
+        print(f"  Events emitted: {len(all_events):,}")
+        print(f"  Window size at end: {len(engine.state.candles_window)}")
+        print(f"  Active OBs: {len(engine.state.active_order_blocks)}")
+        print(f"  Active FVGs: {len(engine.state.active_fvgs)}")
+
+    # Hard upper bound — generous to account for CI variability.
+    assert elapsed < 30.0, f"Too slow: {elapsed:.2f}s for {n} candles"
+    # Sanity check that detection actually fired.
+    assert len(all_events) > 0, "No events emitted — something is wrong"
