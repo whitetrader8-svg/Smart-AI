@@ -93,3 +93,8 @@ filterwarnings = [
 markers = [
     "critical_path: marks tests for critical-path modules that require 100% coverage",
 ]
+
+[tool.bandit]
+# B101: assert usage — expected and idiomatic in pytest test files
+skips = ["B101"]
+exclude_dirs = [".venv", "smc_platform/tests"]

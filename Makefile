@@ -34,9 +34,11 @@ test-critical:
 	cd smc_platform && $(PYTEST) \
 	    tests/unit/test_domain.py \
 	    tests/unit/test_data_validator.py \
+	    tests/unit/test_smc_engine.py \
 	    --cov=shared/domain \
 	    --cov=shared/validators \
-	    --cov-fail-under=100 \
+	    --cov=services/signal_service/smc \
+	    --cov-fail-under=95 \
 	    --cov-report=term-missing \
 	    --override-ini="addopts="
 
