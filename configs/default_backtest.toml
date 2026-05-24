@@ -1,0 +1,46 @@
+# Default Backtest Configuration (Iteration 6.6)
+#
+# Loaded by tools/run_backtest.py via tomllib (stdlib).  Decimal values are
+# stored as strings to preserve precision through the TOML round-trip.
+
+[backtest]
+initial_capital = "10000"
+fixed_position_size = "1.0"
+commission_bps = "4"          # 0.04% per side
+fill_at_next_bar_open = true
+sl_priority_over_tp = true
+compute_drawdown_curve = true
+compute_per_signal_metrics = true
+max_bars_in_position = 1000
+stop_on_critical_error = false  # capture errors but continue for backtest robustness
+
+[smc]
+swing_length = 5
+impulse_atr_mult = "1.5"
+atr_period = 14
+fvg_fill_threshold = "0.5"
+liquidity_sweep_lookback = 20
+sliding_window_size = 200
+min_impulse_bars = 1
+max_active_order_blocks = 10
+max_active_fvgs = 20
+
+[signal_engine]
+signal_threshold = "0.3"
+min_rr = "1.5"
+sl_buffer_atr_mult = "0.25"
+tp_extension_rr = "2.0"
+session_utc_ranges = [[0, 24]]   # 24/7 for crypto
+weight_rule = "1.0"
+weight_ml = "0.0"
+require_htf_alignment = false
+use_ob_midpoint_entry = true
+sweep_lookback_bars = 10
+
+[memory]
+snapshot_every_n_events = 10000
+snapshot_every_seconds = 3600
+dedup_window_days = 1   # short for backtests — long windows starve emissions
+max_active_structures_per_type = 50
+cache_recent_events_limit = 10000
+enable_snapshots = false   # backtest in-memory only

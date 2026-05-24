@@ -71,3 +71,6 @@ Thumbs.db
 *.pem
 *.key
 secrets/
+
+# Historical market data (regenerate via tools/download_binance_data.py)
+data/
