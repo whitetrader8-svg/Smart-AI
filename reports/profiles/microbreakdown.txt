@@ -1,0 +1,7 @@
+====================================================================================================
+Micro-breakdown — sub-stage timings (µs) for emit-path events
+====================================================================================================
+features.htf_trend: n=200 mean=6.02µs median=4.75µs p95=11.82µs max=40.10µs
+features.fvg_in_zone: n=200 mean=87.22µs median=56.87µs p95=127.38µs max=4844.11µs
+features.sweep_lookback: n=200 mean=6.35µs median=4.84µs p95=12.09µs max=43.80µs
+dedup.full_dedup_signal: n=200 mean=57.60µs median=44.81µs p95=122.66µs max=1179.93µs

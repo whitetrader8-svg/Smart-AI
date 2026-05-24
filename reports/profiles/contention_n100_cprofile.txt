@@ -1,0 +1,81 @@
+====================================================================================================
+cProfile — contention_n100 (sorted by CUMULATIVE TIME, top 30)
+====================================================================================================
+         43762 function calls (43760 primitive calls) in 0.069 seconds
+
+   Ordered by: cumulative time
+   List reduced from 275 to 30 due to restriction <30>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+        1    0.000    0.000    0.069    0.069 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/runners.py:160(run)
+        3    0.000    0.000    0.068    0.023 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:618(run_until_complete)
+        3    0.000    0.000    0.068    0.023 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:594(run_forever)
+        1    0.000    0.000    0.068    0.068 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/runners.py:86(run)
+       21    0.003    0.000    0.068    0.003 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:1859(_run_once)
+     1011    0.001    0.000    0.063    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/events.py:82(_run)
+     1011    0.002    0.000    0.062    0.000 {method 'run' of '_contextvars.Context' objects}
+      500    0.012    0.000    0.041    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:172(process_event)
+        6    0.000    0.000    0.013    0.002 /Users/u000/white/tools/profile_signal_engine.py:174(scenario_contention)
+      495    0.004    0.000    0.012    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:501(_no_trade)
+        5    0.003    0.001    0.011    0.002 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/tasks.py:728(gather)
+      555    0.001    0.000    0.009    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/pydantic/main.py:253(__init__)
+      555    0.007    0.000    0.008    0.000 {method 'validate_python' of 'pydantic_core._pydantic_core.SchemaValidator' objects}
+      503    0.001    0.000    0.007    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/tasks.py:662(_ensure_future)
+     1011    0.002    0.000    0.007    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:752(call_soon)
+      503    0.002    0.000    0.006    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:430(create_task)
+     1011    0.003    0.000    0.005    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:781(_call_soon)
+     1525    0.004    0.000    0.004    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:528(_record_ms)
+     1540    0.001    0.000    0.002    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/locks.py:20(__aexit__)
+      500    0.001    0.000    0.002    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/tasks.py:764(_done_callback)
+     1540    0.001    0.000    0.002    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/locks.py:14(__aenter__)
+     1012    0.002    0.000    0.002    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/events.py:35(__init__)
+      500    0.002    0.000    0.002    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:426(_direction_from_event)
+     1540    0.001    0.000    0.001    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/locks.py:125(release)
+        5    0.000    0.000    0.001    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_native.py:163(meth)
+        5    0.000    0.000    0.001    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_base.py:192(_proxy_to_logger)
+      500    0.001    0.000    0.001    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:533(_elapsed_ms)
+       21    0.000    0.000    0.001    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/selectors.py:558(select)
+        5    0.000    0.000    0.001    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_base.py:122(_process_event)
+     4060    0.001    0.000    0.001    0.000 {built-in method time.perf_counter}
+
+
+
+====================================================================================================
+cProfile — contention_n100 (sorted by TOTAL TIME, top 30)
+====================================================================================================
+         43762 function calls (43760 primitive calls) in 0.069 seconds
+
+   Ordered by: internal time
+   List reduced from 275 to 30 due to restriction <30>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+      500    0.012    0.000    0.041    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:172(process_event)
+      555    0.007    0.000    0.008    0.000 {method 'validate_python' of 'pydantic_core._pydantic_core.SchemaValidator' objects}
+     1525    0.004    0.000    0.004    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:528(_record_ms)
+      495    0.004    0.000    0.012    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:501(_no_trade)
+        5    0.003    0.001    0.011    0.002 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/tasks.py:728(gather)
+       21    0.003    0.000    0.068    0.003 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:1859(_run_once)
+     1011    0.003    0.000    0.005    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:781(_call_soon)
+     1011    0.002    0.000    0.062    0.000 {method 'run' of '_contextvars.Context' objects}
+     1011    0.002    0.000    0.007    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:752(call_soon)
+      503    0.002    0.000    0.006    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:430(create_task)
+      500    0.002    0.000    0.002    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:426(_direction_from_event)
+     1012    0.002    0.000    0.002    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/events.py:35(__init__)
+     1011    0.001    0.000    0.063    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/events.py:82(_run)
+      500    0.001    0.000    0.002    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/tasks.py:764(_done_callback)
+     1540    0.001    0.000    0.002    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/locks.py:14(__aenter__)
+     1540    0.001    0.000    0.001    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/locks.py:125(release)
+      503    0.001    0.000    0.007    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/tasks.py:662(_ensure_future)
+     4060    0.001    0.000    0.001    0.000 {built-in method time.perf_counter}
+      500    0.001    0.000    0.001    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:533(_elapsed_ms)
+     1540    0.001    0.000    0.002    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/locks.py:20(__aexit__)
+      555    0.001    0.000    0.009    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/pydantic/main.py:253(__init__)
+       23    0.001    0.000    0.001    0.000 {method 'control' of 'select.kqueue' objects}
+      535    0.001    0.000    0.001    0.000 /Users/u000/white/smc_platform/shared/domain/types.py:8(_require_utc)
+     1540    0.001    0.000    0.001    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/locks.py:93(acquire)
+      500    0.001    0.000    0.001    0.000 {method 'timestamp' of 'datetime.datetime' objects}
+     1058    0.001    0.000    0.001    0.000 {built-in method builtins.isinstance}
+      503    0.001    0.000    0.001    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/_weakrefset.py:85(add)
+      500    0.000    0.000    0.000    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/filters/relevance.py:12(is_triggering_event)
+      507    0.000    0.000    0.000    0.000 {built-in method builtins.hasattr}
+     1521    0.000    0.000    0.000    0.000 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:518(_check_closed)

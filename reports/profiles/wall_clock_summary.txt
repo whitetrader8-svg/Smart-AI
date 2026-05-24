@@ -1,0 +1,10 @@
+====================================================================================================
+Iter 6.5a Phase 1 — wall-clock timings (no profiler overhead)
+====================================================================================================
+emit: n=500 mean=0.7610ms median=0.4595ms p95=1.9375ms p99=6.3900ms max=9.0087ms
+preflight: n=500 mean=0.0392ms median=0.0270ms p95=0.0379ms p99=0.1115ms max=4.3831ms
+miss: n=500 mean=0.0324ms median=0.0208ms p95=0.0320ms p99=0.1418ms max=4.0712ms
+contention_n=1: n=5 mean=0.4962ms median=0.4941ms p95=0.5944ms p99=0.5944ms max=0.5944ms
+contention_n=10: n=5 mean=2.1110ms median=0.8298ms p95=7.3135ms p99=7.3135ms max=7.3135ms
+contention_n=100: n=5 mean=4.6464ms median=3.2335ms p95=10.0799ms p99=10.0799ms max=10.0799ms
+contention_n=1000: n=5 mean=49.1720ms median=45.6998ms p95=70.4007ms p99=70.4007ms max=70.4007ms

@@ -1,0 +1,33 @@
+====================================================================================================
+tracemalloc — preflight (top 30 allocations by size, after run)
+====================================================================================================
+/Users/u000/white/tools/profile_signal_engine.py:153: size=2256 B, count=94, average=24 B
+/Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:525: size=1264 B, count=11, average=115 B
+/Users/u000/white/.venv/lib/python3.11/site-packages/pydantic/main.py:263: size=896 B, count=14, average=64 B
+/Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/tracemalloc.py:560: size=304 B, count=2, average=152 B
+/Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/tracemalloc.py:423: size=304 B, count=2, average=152 B
+/Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_base.py:168: size=240 B, count=2, average=120 B
+/Users/u000/white/.venv/lib/python3.11/site-packages/structlog/processors.py:557: size=110 B, count=2, average=55 B
+/Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:191: size=64 B, count=1, average=64 B
+/Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_native.py:164: size=64 B, count=1, average=64 B
+/Users/u000/white/.venv/lib/python3.11/site-packages/structlog/dev.py:899: size=56 B, count=1, average=56 B
+/Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/selectors.py:542: size=56 B, count=1, average=56 B
+/Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/unix_events.py:70: size=56 B, count=1, average=56 B
+/Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:614: size=32 B, count=1, average=32 B
+
+====================================================================================================
+tracemalloc — preflight (DIFF before→after, top 30)
+====================================================================================================
+/Users/u000/white/tools/profile_signal_engine.py:153: size=2256 B (+2256 B), count=94 (+94), average=24 B
+/Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:525: size=1264 B (+1264 B), count=11 (+11), average=115 B
+/Users/u000/white/.venv/lib/python3.11/site-packages/pydantic/main.py:263: size=896 B (+896 B), count=14 (+14), average=64 B
+/Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/tracemalloc.py:560: size=304 B (+304 B), count=2 (+2), average=152 B
+/Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/tracemalloc.py:423: size=304 B (+304 B), count=2 (+2), average=152 B
+/Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_base.py:168: size=240 B (+240 B), count=2 (+2), average=120 B
+/Users/u000/white/.venv/lib/python3.11/site-packages/structlog/processors.py:557: size=110 B (+110 B), count=2 (+2), average=55 B
+/Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:191: size=64 B (+64 B), count=1 (+1), average=64 B
+/Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_native.py:164: size=64 B (+64 B), count=1 (+1), average=64 B
+/Users/u000/white/.venv/lib/python3.11/site-packages/structlog/dev.py:899: size=56 B (+56 B), count=1 (+1), average=56 B
+/Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/selectors.py:542: size=56 B (+56 B), count=1 (+1), average=56 B
+/Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/unix_events.py:70: size=56 B (+56 B), count=1 (+1), average=56 B
+/Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:614: size=32 B (+32 B), count=1 (+1), average=32 B

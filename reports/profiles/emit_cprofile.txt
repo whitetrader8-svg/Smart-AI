@@ -1,0 +1,81 @@
+====================================================================================================
+cProfile — emit (sorted by CUMULATIVE TIME, top 30)
+====================================================================================================
+         154767 function calls (154765 primitive calls) in 0.601 seconds
+
+   Ordered by: cumulative time
+   List reduced from 268 to 30 due to restriction <30>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+        1    0.000    0.000    0.601    0.601 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/runners.py:160(run)
+        3    0.000    0.000    0.601    0.200 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:618(run_until_complete)
+        3    0.000    0.000    0.600    0.200 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:594(run_forever)
+        1    0.000    0.000    0.600    0.600 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/runners.py:86(run)
+        6    0.000    0.000    0.600    0.100 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/base_events.py:1859(_run_once)
+        6    0.000    0.000    0.600    0.100 /Users/u000/.local/share/uv/python/cpython-3.11.15-macos-x86_64-none/lib/python3.11/asyncio/events.py:82(_run)
+        6    0.000    0.000    0.600    0.100 {method 'run' of '_contextvars.Context' objects}
+        1    0.012    0.012    0.600    0.600 /Users/u000/white/tools/profile_signal_engine.py:123(scenario_emit)
+      500    0.060    0.000    0.543    0.001 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:172(process_event)
+      500    0.005    0.000    0.141    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_native.py:163(meth)
+      500    0.002    0.000    0.136    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_base.py:192(_proxy_to_logger)
+      500    0.008    0.000    0.119    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_base.py:122(_process_event)
+      500    0.007    0.000    0.103    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:470(_fvg_present_in_zone)
+      500    0.013    0.000    0.100    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/structure_memory.py:131(dedup_signal)
+      500    0.003    0.000    0.082    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/structure_memory.py:119(query)
+      500    0.027    0.000    0.080    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/cache.py:136(query)
+     5002    0.009    0.000    0.078    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/pydantic/main.py:253(__init__)
+      500    0.007    0.000    0.072    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/dev.py:892(__call__)
+     5002    0.061    0.000    0.070    0.000 {method 'validate_python' of 'pydantic_core._pydantic_core.SchemaValidator' objects}
+      500    0.044    0.000    0.044    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/cache.py:163(is_signal_recently_fired)
+     3000    0.015    0.000    0.033    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/dev.py:297(__call__)
+      500    0.032    0.000    0.032    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/cache.py:140(<listcomp>)
+      500    0.011    0.000    0.029    0.000 /Users/u000/white/tools/profile_signal_engine.py:89(_seed_structure)
+      500    0.001    0.000    0.029    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/processors.py:492(__call__)
+      500    0.002    0.000    0.028    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/processors.py:556(stamper_fmt_local)
+      500    0.013    0.000    0.027    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/dev.py:899(<listcomp>)
+      500    0.003    0.000    0.027    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/dev.py:903(<listcomp>)
+      500    0.024    0.000    0.024    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/cache.py:182(find_signal_by_idempotency_key)
+      500    0.006    0.000    0.022    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/features.py:45(extract_features)
+      500    0.020    0.000    0.020    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/cache.py:142(<listcomp>)
+
+
+
+====================================================================================================
+cProfile — emit (sorted by TOTAL TIME, top 30)
+====================================================================================================
+         154767 function calls (154765 primitive calls) in 0.601 seconds
+
+   Ordered by: internal time
+   List reduced from 268 to 30 due to restriction <30>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+     5002    0.061    0.000    0.070    0.000 {method 'validate_python' of 'pydantic_core._pydantic_core.SchemaValidator' objects}
+      500    0.060    0.000    0.543    0.001 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:172(process_event)
+      500    0.044    0.000    0.044    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/cache.py:163(is_signal_recently_fired)
+      500    0.032    0.000    0.032    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/cache.py:140(<listcomp>)
+      500    0.027    0.000    0.080    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/cache.py:136(query)
+      500    0.024    0.000    0.024    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/cache.py:182(find_signal_by_idempotency_key)
+      500    0.020    0.000    0.020    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/cache.py:142(<listcomp>)
+     4000    0.016    0.000    0.017    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:528(_record_ms)
+     3000    0.015    0.000    0.033    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/dev.py:297(__call__)
+     5000    0.015    0.000    0.015    0.000 {method 'astimezone' of 'datetime.datetime' objects}
+      500    0.013    0.000    0.100    0.000 /Users/u000/white/smc_platform/services/signal_service/memory/structure_memory.py:131(dedup_signal)
+      500    0.013    0.000    0.027    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/dev.py:899(<listcomp>)
+      500    0.013    0.000    0.013    0.000 {built-in method builtins.print}
+        1    0.012    0.012    0.600    0.600 /Users/u000/white/tools/profile_signal_engine.py:123(scenario_emit)
+      500    0.011    0.000    0.029    0.000 /Users/u000/white/tools/profile_signal_engine.py:89(_seed_structure)
+      500    0.010    0.000    0.010    0.000 {method 'strftime' of 'datetime.date' objects}
+      500    0.010    0.000    0.013    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:438(_htf_trend)
+      500    0.009    0.000    0.016    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/setup_builder.py:24(build_setup)
+     5002    0.009    0.000    0.078    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/pydantic/main.py:253(__init__)
+      500    0.008    0.000    0.119    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_base.py:122(_process_event)
+      500    0.007    0.000    0.014    0.000 /Users/u000/white/tools/profile_signal_engine.py:103(_ob_event)
+     4000    0.007    0.000    0.009    0.000 /Users/u000/white/smc_platform/shared/domain/types.py:8(_require_utc)
+      500    0.007    0.000    0.103    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/pipeline.py:470(_fvg_present_in_zone)
+      500    0.007    0.000    0.072    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/dev.py:892(__call__)
+     2000    0.007    0.000    0.007    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/dev.py:877(_repr)
+      500    0.006    0.000    0.010    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_config.py:349(bind)
+      500    0.006    0.000    0.009    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/features.py:37(_age_in_bars)
+      500    0.006    0.000    0.022    0.000 /Users/u000/white/smc_platform/services/signal_service/signal_engine/features.py:45(extract_features)
+     3500    0.005    0.000    0.008    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/dev.py:110(_pad)
+      500    0.005    0.000    0.141    0.000 /Users/u000/white/.venv/lib/python3.11/site-packages/structlog/_native.py:163(meth)
