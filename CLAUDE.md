@@ -1,8 +1,8 @@
 # SMC Trading Platform — Context for Claude Code
 
 ## Project Overview
-Production-grade автономная торговая платформа на основе Smart Money Concepts (SMC). 
-Гибридная архитектура: Pine Script на TradingView для первичной генерации сигналов + 
+Production-grade автономная торговая платформа на основе Smart Money Concepts (SMC).
+Гибридная архитектура: Pine Script на TradingView для первичной генерации сигналов +
 Python-бэкенд для верификации, риск-менеджмента и исполнения через брокерские API.
 
 ## Technology Stack
@@ -44,6 +44,14 @@ Python-бэкенд для верификации, риск-менеджмент
 
 ## Project Structure
 [здесь будет финальная структура из обсуждения]
+
+## Reference Documents
+- `reports/regression_analysis.md` — Iter 6.5a baseline performance characterization.
+  Side-by-side Iter 6 vs Iter 6.5 profiling (no regression found; 0.288→0.51 ms claim
+  was a measurement artifact between non-comparable benchmark configurations).
+  Contains ranked emit-path hotspots (structlog, fvg_in_zone, dedup O(N) scans) with
+  estimated savings. **Do not act on the hotspot list without empirical justification
+  from backtest data — see §9 of the report.**
 
 ## Architecture Decisions
 - Микросервисная архитектура с NATS JetStream как event bus
