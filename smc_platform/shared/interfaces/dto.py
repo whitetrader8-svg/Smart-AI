@@ -4,6 +4,7 @@ All DTOs are immutable Pydantic v2 models (frozen=True).
 Decimal is used for all monetary and quantity fields.
 UTCDatetime is used for all temporal fields.
 """
+
 from decimal import Decimal
 
 from pydantic import BaseModel, Field, model_validator
@@ -86,6 +87,10 @@ class SymbolInfo(BaseModel, frozen=True):
     maker_fee_bps: Decimal = Field(..., ge=0, description="Maker fee in basis points")
     taker_fee_bps: Decimal = Field(..., ge=0, description="Taker fee in basis points")
     margin_rate: Decimal = Field(..., ge=0, le=1, description="Initial margin rate [0, 1]")
+    is_shortable: bool = Field(default=True, description="Whether short positions are allowed")
+    min_notional: Decimal = Field(
+        default=Decimal("0"), ge=0, description="Minimum order value in quote currency"
+    )
 
     def __str__(self) -> str:
         return (
@@ -176,8 +181,7 @@ class PositionUpdate(BaseModel, frozen=True):
 
     def __str__(self) -> str:
         return (
-            f"PositionUpdate({self.position_id} {self.symbol} "
-            f"{self.side} qty={self.quantity})"
+            f"PositionUpdate({self.position_id} {self.symbol} " f"{self.side} qty={self.quantity})"
         )
 
 

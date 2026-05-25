@@ -32,6 +32,12 @@ from decimal import Decimal
 
 import structlog
 
+from smc_platform.services.risk_service import (
+    ClosedTradeRecord,
+    RiskDecision,
+    RiskManager,
+    RiskOutcome,
+)
 from smc_platform.services.signal_service.memory import (
     InMemoryRepository,
     StructureMemory,
@@ -71,10 +77,30 @@ log = structlog.get_logger(__name__)
 # We re-use the NoTradeRecord shape but use a synthetic reason string in details
 # because adding to ``NoTradeReason`` would couple backtest into signal_engine.
 _POSITION_OPEN_DETAIL = "POSITION_OPEN"
+# Synthetic detail string used when ``RiskManager.evaluate`` REJECTS the
+# signal — the broker-side machine-readable reason is included as well.
+_RISK_REJECTED_DETAIL = "RISK_MANAGER_REJECTED"
 
 
 class NaiveBacktestEngine:
-    """Bar-level backtest orchestrator with idealised fills."""
+    """Bar-level backtest orchestrator with idealised fills.
+
+    Args:
+        config: Backtest configuration.
+        smc_config: SMC engine configuration.
+        signal_config: Signal engine configuration.
+        memory_config: Structure memory configuration.
+        clock: UTC clock override (tests).
+        news_provider: Optional news provider; defaults to a stub.
+        risk_manager: Optional :class:`RiskManager`.  When supplied,
+            every emitted signal is routed through ``risk_manager.evaluate``;
+            APPROVED decisions drive sizing (``decision.quantity`` overrides
+            ``config.fixed_position_size``); REJECTED decisions are recorded
+            as no-trades with ``RISK_MANAGER_REJECTED`` detail.  When
+            ``None`` (default), legacy fixed-size behaviour is preserved
+            verbatim for backwards-compatibility with the 65 existing
+            backtest tests.
+    """
 
     def __init__(
         self,
@@ -84,6 +110,7 @@ class NaiveBacktestEngine:
         memory_config: StructureMemoryConfig,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         news_provider: NewsProvider | None = None,
+        risk_manager: RiskManager | None = None,
     ) -> None:
         self._config = config
         self._smc_config = smc_config
@@ -92,6 +119,7 @@ class NaiveBacktestEngine:
         self._clock = clock
         self._news = news_provider or StubNewsProvider()
         self._fill_model = NaiveFillModel(config)
+        self._risk_manager = risk_manager
 
     async def run(
         self,
@@ -158,9 +186,22 @@ class NaiveBacktestEngine:
         equity_curve: list[EquityPoint] = []
         open_trade: SimulatedTrade | None = None
         pending_signal: TradingSignal | None = None
+        # When ``risk_manager`` is wired, ``pending_position_size`` carries
+        # the sizer-derived quantity for the queued signal; the reservation
+        # id is needed to call confirm/cancel after fill / exit.
+        pending_position_size: Decimal | None = None
+        pending_reservation_id: str | None = None
+        # Track the reservation id that belongs to the currently open trade
+        # so we can call ``record_position_closed`` on exit.
+        open_reservation_id: str | None = None
         bars_held = 0
         equity = self._config.initial_capital
         signals_seen = 0
+
+        # Bring up RiskManager once for the whole run (snapshot reconciliation
+        # + background tasks) — caller is responsible for shutdown afterwards.
+        if self._risk_manager is not None and not self._risk_manager._started:
+            await self._risk_manager.start()
 
         for candle in candles:
             try:
@@ -185,16 +226,36 @@ class NaiveBacktestEngine:
                         net = open_trade.net_pnl
                         if net is not None:
                             equity = equity + net
+                        # Notify RiskManager so it tracks streaks / drawdown.
+                        if (
+                            self._risk_manager is not None
+                            and open_reservation_id is not None
+                            and net is not None
+                        ):
+                            await self._risk_manager.record_position_closed(
+                                ClosedTradeRecord(
+                                    position_id=open_reservation_id,
+                                    symbol=open_trade.symbol,
+                                    closed_at=exit_result.triggered_at_bar,
+                                    realized_pnl=net,
+                                )
+                            )
                         closed_trades.append(open_trade)
                         open_trade = None
+                        open_reservation_id = None
                         bars_held = 0
 
                 # 2. Process pending entry (signal queued on previous bar)
                 if open_trade is None and pending_signal is not None:
                     entry = self._fill_model.simulate_entry(pending_signal, candle)
+                    position_size = (
+                        pending_position_size
+                        if pending_position_size is not None
+                        else self._config.fixed_position_size
+                    )
                     if entry.executed and entry.entry_price is not None:
                         commission = self._fill_model.commission_for(
-                            entry.entry_price, self._config.fixed_position_size
+                            entry.entry_price, position_size
                         )
                         open_trade = SimulatedTrade(
                             trade_id=uuid.uuid4().hex,
@@ -206,7 +267,7 @@ class NaiveBacktestEngine:
                             entry_commission=commission,
                             initial_sl=pending_signal.stop_loss,
                             initial_tp=pending_signal.take_profit,
-                            position_size=self._config.fixed_position_size,
+                            position_size=position_size,
                             signal_score=pending_signal.final_score,
                             signal_features=pending_signal.features,
                             structure_id=pending_signal.structure_ids[0]
@@ -215,7 +276,25 @@ class NaiveBacktestEngine:
                             structure_type=pending_signal.setup.structure_type,
                         )
                         bars_held = 0
+                        # Confirm the reservation with the actual fill.
+                        if self._risk_manager is not None and pending_reservation_id is not None:
+                            await self._risk_manager.confirm_executed(
+                                pending_reservation_id,
+                                position_id=pending_reservation_id,
+                                actual_quantity=position_size,
+                                actual_entry_price=entry.entry_price,
+                                opened_at=candle.timestamp,
+                            )
+                            open_reservation_id = pending_reservation_id
+                    else:
+                        # Fill failed — release the reservation.
+                        if self._risk_manager is not None and pending_reservation_id is not None:
+                            await self._risk_manager.cancel_reservation(
+                                pending_reservation_id, "fill_failed"
+                            )
                     pending_signal = None
+                    pending_position_size = None
+                    pending_reservation_id = None
 
                 # 3. Feed candle to SMC engine
                 events = smc_engine.process_candle(candle)
@@ -243,11 +322,25 @@ class NaiveBacktestEngine:
                         if open_trade is not None:
                             # Concurrent constraint — record as no-trade
                             no_trades.append(self._make_position_open_record(result, candle))
-                        elif pending_signal is None:
-                            pending_signal = result
-                        else:
+                        elif pending_signal is not None:
                             # Another signal already queued for next bar
                             no_trades.append(self._make_position_open_record(result, candle))
+                        elif self._risk_manager is not None:
+                            decision = await self._risk_manager.evaluate(result)
+                            if (
+                                decision.outcome == RiskOutcome.APPROVED
+                                and decision.quantity is not None
+                            ):
+                                pending_signal = result
+                                pending_position_size = decision.quantity
+                                pending_reservation_id = decision.reservation_id
+                            else:
+                                no_trades.append(
+                                    self._make_risk_rejection_record(result, candle, decision)
+                                )
+                        else:
+                            pending_signal = result
+                            pending_position_size = self._config.fixed_position_size
                     elif isinstance(result, NoTradeRecord):
                         no_trades.append(result)
 
@@ -317,6 +410,36 @@ class NaiveBacktestEngine:
         if trade.direction == "LONG":
             return (mark - trade.entry_price) * trade.position_size
         return (trade.entry_price - mark) * trade.position_size
+
+    @staticmethod
+    def _make_risk_rejection_record(
+        signal: TradingSignal, candle: Candle, decision: RiskDecision
+    ) -> NoTradeRecord:
+        """Wrap a REJECTED RiskDecision into a NoTradeRecord.
+
+        Uses ``IRRELEVANT_EVENT`` as the carrier reason (same trick as
+        ``_make_position_open_record``) and stores the real risk reason
+        in ``details``.
+        """
+        from smc_platform.services.signal_service.signal_engine import NoTradeReason
+
+        return NoTradeRecord(
+            reason=NoTradeReason.IRRELEVANT_EVENT,
+            event_id=signal.signal_id,
+            structure_id=signal.structure_ids[0] if signal.structure_ids else None,
+            symbol=signal.symbol,
+            timeframe=signal.timeframe,
+            details={
+                "backtest_reason": _RISK_REJECTED_DETAIL,
+                "risk_rejection_reason": (
+                    decision.reason.value if decision.reason is not None else "UNKNOWN"
+                ),
+                "signal_id": signal.signal_id,
+                "decision_id": decision.decision_id,
+            },
+            timestamp=candle.timestamp,
+            processing_time_ms=Decimal("0"),
+        )
 
     @staticmethod
     def _make_position_open_record(signal: TradingSignal, candle: Candle) -> NoTradeRecord:

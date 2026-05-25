@@ -31,8 +31,12 @@ Python-бэкенд для верификации, риск-менеджмент
 9. Никаких magic numbers — все константы в config или enum.
 
 ## Critical-Path Modules (требуют двойного ревью)
-- services/risk_service/risk_manager.py
-- services/risk_service/emergency.py
+- services/risk_service/manager.py
+- services/risk_service/sizing.py
+- services/risk_service/limits.py
+- services/risk_service/state_tracker.py
+- services/risk_service/emergency/protection.py
+- services/risk_service/emergency/triggers.py
 - services/execution_service/order_manager.py
 - governance/policy_enforcer.py
 - ml/signal_model.py (inference path)

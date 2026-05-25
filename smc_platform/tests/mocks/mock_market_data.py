@@ -1,4 +1,5 @@
 """In-memory MarketDataProvider stub for tests."""
+
 from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import UTC, datetime
 
@@ -19,6 +20,18 @@ class MockMarketDataProvider(MarketDataProvider):
     def __init__(self, candles: list[Candle] | None = None) -> None:
         self._candles: list[Candle] = candles or []
         self._connected: bool = True
+        self._last_heartbeat: datetime = datetime.now(UTC)
+
+    async def last_heartbeat_at(self) -> datetime:
+        return self._last_heartbeat
+
+    def set_heartbeat(self, ts: datetime) -> None:
+        """Force heartbeat timestamp (test helper)."""
+        self._last_heartbeat = ts
+
+    def disconnect(self) -> None:
+        """Simulate disconnect (test helper)."""
+        self._connected = False
 
     # ── Properties ─────────────────────────────────────────────────────────────
 
@@ -53,9 +66,7 @@ class MockMarketDataProvider(MarketDataProvider):
             (
                 c
                 for c in self._candles
-                if c.symbol == symbol
-                and c.timeframe == timeframe
-                and start <= c.timestamp <= end
+                if c.symbol == symbol and c.timeframe == timeframe and start <= c.timestamp <= end
             ),
             key=lambda c: c.timestamp,
         )

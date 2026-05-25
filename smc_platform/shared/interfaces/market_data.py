@@ -1,6 +1,8 @@
 """Abstract MarketDataProvider interface."""
+
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
+from datetime import datetime
 
 from smc_platform.shared.domain.candle import Candle
 from smc_platform.shared.domain.types import UTCDatetime
@@ -38,6 +40,14 @@ class MarketDataProvider(ABC):
     @abstractmethod
     def is_connected(self) -> bool:  # pragma: no cover
         """True while the underlying connection or session is active."""
+
+    @abstractmethod
+    async def last_heartbeat_at(self) -> datetime:  # pragma: no cover
+        """UTC timestamp of the most recent successful data exchange.
+
+        Used by ``EmergencyProtection`` to detect data-feed disconnects.
+        Returns ``datetime.fromtimestamp(0, UTC)`` if never seen.
+        """
 
     # ── Data access ────────────────────────────────────────────────────────────
 
@@ -115,9 +125,7 @@ class MarketDataProvider(ABC):
         """
 
     @abstractmethod
-    async def validate_data(
-        self, candles: list[Candle]
-    ) -> ValidationReport:  # pragma: no cover
+    async def validate_data(self, candles: list[Candle]) -> ValidationReport:  # pragma: no cover
         """Run data-quality checks over a candle series.
 
         Checks performed:

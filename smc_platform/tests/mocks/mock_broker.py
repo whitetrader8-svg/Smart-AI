@@ -1,4 +1,5 @@
 """In-memory BrokerProvider stub for tests."""
+
 from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -44,13 +45,22 @@ class MockBrokerProvider(BrokerProvider):
         positions: Pre-seeded positions. Defaults to empty.
     """
 
-    def __init__(self, positions: list[Position] | None = None) -> None:
+    def __init__(
+        self,
+        positions: list[Position] | None = None,
+        *,
+        shorts_allowed: bool = True,
+        balance: Balance | None = None,
+        symbol_info: SymbolInfo | None = None,
+    ) -> None:
         self._orders: dict[str, Order] = {}
-        self._positions: dict[str, Position] = {
-            p.position_id: p for p in (positions or [])
-        }
+        self._positions: dict[str, Position] = {p.position_id: p for p in (positions or [])}
         self._connected: bool = True
         self._order_counter: int = 0
+        self._shorts_allowed: bool = shorts_allowed
+        self._last_heartbeat: datetime = datetime.now(_UTC)
+        self._balance: Balance = balance or _DEFAULT_BALANCE
+        self._symbol_info: SymbolInfo = symbol_info or _DEFAULT_SYMBOL_INFO
 
     # ── Connection ─────────────────────────────────────────────────────────────
 
@@ -59,7 +69,24 @@ class MockBrokerProvider(BrokerProvider):
         return self._connected
 
     async def ping(self) -> float:
+        self._last_heartbeat = datetime.now(_UTC)
         return 1.0
+
+    async def last_heartbeat_at(self) -> datetime:
+        return self._last_heartbeat
+
+    async def is_short_allowed(self, symbol: str) -> bool:
+        return self._shorts_allowed
+
+    # ── Test helpers for heartbeat / connection control ────────────────────────
+
+    def set_heartbeat(self, ts: datetime) -> None:
+        """Force a specific heartbeat timestamp (test helper)."""
+        self._last_heartbeat = ts
+
+    def disconnect(self) -> None:
+        """Simulate disconnect (test helper)."""
+        self._connected = False
 
     # ── Order management ───────────────────────────────────────────────────────
 
@@ -117,8 +144,7 @@ class MockBrokerProvider(BrokerProvider):
         return [
             o
             for o in self._orders.values()
-            if o.status in open_statuses
-            and (symbol is None or o.symbol == symbol)
+            if o.status in open_statuses and (symbol is None or o.symbol == symbol)
         ]
 
     # ── Positions & account ────────────────────────────────────────────────────
@@ -127,31 +153,38 @@ class MockBrokerProvider(BrokerProvider):
         return [
             p
             for p in self._positions.values()
-            if p.status != PositionStatus.CLOSED
-            and (symbol is None or p.symbol == symbol)
+            if p.status != PositionStatus.CLOSED and (symbol is None or p.symbol == symbol)
         ]
 
     async def get_balance(self) -> Balance:
-        return _DEFAULT_BALANCE
+        return self._balance
 
     async def get_symbol_info(self, symbol: str) -> SymbolInfo:
         return SymbolInfo(
             symbol=symbol,
-            min_lot=_DEFAULT_SYMBOL_INFO.min_lot,
-            lot_step=_DEFAULT_SYMBOL_INFO.lot_step,
-            tick_size=_DEFAULT_SYMBOL_INFO.tick_size,
-            max_leverage=_DEFAULT_SYMBOL_INFO.max_leverage,
-            maker_fee_bps=_DEFAULT_SYMBOL_INFO.maker_fee_bps,
-            taker_fee_bps=_DEFAULT_SYMBOL_INFO.taker_fee_bps,
-            margin_rate=_DEFAULT_SYMBOL_INFO.margin_rate,
+            min_lot=self._symbol_info.min_lot,
+            lot_step=self._symbol_info.lot_step,
+            tick_size=self._symbol_info.tick_size,
+            max_leverage=self._symbol_info.max_leverage,
+            maker_fee_bps=self._symbol_info.maker_fee_bps,
+            taker_fee_bps=self._symbol_info.taker_fee_bps,
+            margin_rate=self._symbol_info.margin_rate,
+            is_shortable=self._symbol_info.is_shortable,
+            min_notional=self._symbol_info.min_notional,
         )
 
     async def get_account_info(self) -> AccountInfo:
         return AccountInfo(
             account_id="MOCK-ACCOUNT-001",
-            currency="USDT",
-            balances=(_DEFAULT_BALANCE,),
+            currency=self._balance.currency,
+            balances=(self._balance,),
         )
+
+    # ── Test helpers for balance / account state ───────────────────────────────
+
+    def set_balance(self, balance: Balance) -> None:
+        """Replace the stored balance (test helper)."""
+        self._balance = balance
 
     # ── Streaming updates ──────────────────────────────────────────────────────
 

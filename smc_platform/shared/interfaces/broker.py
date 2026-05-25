@@ -1,6 +1,8 @@
 """Abstract BrokerProvider interface."""
+
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
+from datetime import datetime
 
 from smc_platform.shared.domain.order import Order
 from smc_platform.shared.domain.position import Position
@@ -41,6 +43,31 @@ class BrokerProvider(ABC):
             ProviderConnectionError: If the broker is not reachable.
         """
 
+    @abstractmethod
+    async def last_heartbeat_at(self) -> datetime:  # pragma: no cover
+        """Return the UTC timestamp of the most recent successful broker exchange.
+
+        Used by ``EmergencyProtection`` to detect disconnects.  Implementations
+        must update this on every successful HTTP/WS round-trip.
+
+        Returns:
+            UTC-aware timestamp; ``datetime.fromtimestamp(0, UTC)`` if never seen.
+        """
+
+    @abstractmethod
+    async def is_short_allowed(self, symbol: str) -> bool:  # pragma: no cover
+        """Return whether short positions are allowed for *symbol*.
+
+        Spot brokers typically return False; margin/futures brokers True.
+        Used by ``RiskManager`` to reject SHORT signals on spot accounts.
+
+        Args:
+            symbol: Trading pair identifier.
+
+        Raises:
+            SymbolNotSupportedError: If the symbol is unknown.
+        """
+
     # ── Order management ───────────────────────────────────────────────────────
 
     @abstractmethod
@@ -77,9 +104,7 @@ class BrokerProvider(ABC):
         """
 
     @abstractmethod
-    async def amend_order(
-        self, order_id: str, **kwargs: object
-    ) -> bool:  # pragma: no cover
+    async def amend_order(self, order_id: str, **kwargs: object) -> bool:  # pragma: no cover
         """Modify an open order in place.
 
         Supported keyword arguments depend on the broker and order type.
@@ -112,9 +137,7 @@ class BrokerProvider(ABC):
         """
 
     @abstractmethod
-    async def get_open_orders(
-        self, symbol: str | None = None
-    ) -> list[Order]:  # pragma: no cover
+    async def get_open_orders(self, symbol: str | None = None) -> list[Order]:  # pragma: no cover
         """Fetch all currently open orders, optionally filtered by symbol.
 
         Args:
@@ -130,9 +153,7 @@ class BrokerProvider(ABC):
     # ── Positions & account ────────────────────────────────────────────────────
 
     @abstractmethod
-    async def get_positions(
-        self, symbol: str | None = None
-    ) -> list[Position]:  # pragma: no cover
+    async def get_positions(self, symbol: str | None = None) -> list[Position]:  # pragma: no cover
         """Fetch all open positions, optionally filtered by symbol.
 
         Args:
