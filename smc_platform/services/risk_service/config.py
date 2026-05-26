@@ -108,9 +108,9 @@ class RiskConfig(BaseModel, frozen=True):
             — safer for critical-path.
     """
 
-    # ── Sizing ────────────────────────────────────────────────────────────────
+    # ── Sizing (Q2 default 0.5 %; Q6 confidence ladder) ───────────────────────
     base_risk_per_trade_pct: Decimal = Field(
-        default=Decimal("0.01"), gt=Decimal("0"), le=Decimal("0.05")
+        default=Decimal("0.005"), gt=Decimal("0"), le=Decimal("0.05")
     )
     confidence_multipliers: dict[Confidence, Decimal] = Field(
         default_factory=lambda: {
@@ -119,29 +119,61 @@ class RiskConfig(BaseModel, frozen=True):
             Confidence.LOW: Decimal("0.5"),
         }
     )
+    # Hard cap on per-trade risk after multipliers (Q3).  Conservative spec
+    # default = same as base, so HIGH-confidence trades stay at 0.75 % (= base
+    # x 1.5) only if max raised; otherwise capped at base.
     max_position_risk_pct: Decimal = Field(
-        default=Decimal("0.02"), gt=Decimal("0"), le=Decimal("0.10")
+        default=Decimal("0.0075"), gt=Decimal("0"), le=Decimal("0.10")
     )
     max_position_per_symbol_pct: Decimal = Field(
-        default=Decimal("0.05"), gt=Decimal("0"), le=Decimal("0.50")
+        default=Decimal("0.25"), gt=Decimal("0"), le=Decimal("1.00")
     )
-    max_leverage_clamp: Decimal = Field(default=Decimal("5"), gt=Decimal("0"))
+    # Per-trade leverage cap (Q3).  Stricter of (config, broker.max_leverage)
+    # applies.  Default 3x.
+    max_leverage_clamp: Decimal = Field(default=Decimal("3"), gt=Decimal("0"), le=Decimal("10"))
 
-    # ── Limits ────────────────────────────────────────────────────────────────
+    # ── Hard exposure limits (Q3) ─────────────────────────────────────────────
     max_concurrent_positions: int = Field(default=5, ge=1, le=100)
+    # Sum of open + PENDING reservation risks across portfolio.  Default 3 %.
+    max_portfolio_risk_pct: Decimal = Field(
+        default=Decimal("0.03"), gt=Decimal("0"), le=Decimal("0.20")
+    )
+    # Counter of APPROVED outcomes per UTC day (Q6).  Resets at midnight UTC.
+    max_daily_new_positions: int = Field(default=20, ge=1, le=200)
+
     min_rr_required: Decimal = Field(default=Decimal("1.5"), gt=Decimal("0"))
+
+    # ── Drawdown protection (Q5) ──────────────────────────────────────────────
     daily_drawdown_limit_pct: Decimal = Field(
         default=Decimal("0.03"), gt=Decimal("0"), le=Decimal("0.50")
     )
     weekly_drawdown_limit_pct: Decimal = Field(
-        default=Decimal("0.05"), gt=Decimal("0"), le=Decimal("0.50")
+        default=Decimal("0.07"), gt=Decimal("0"), le=Decimal("0.50")
     )
     monthly_drawdown_limit_pct: Decimal = Field(
         default=Decimal("0.10"), gt=Decimal("0"), le=Decimal("0.50")
     )
-    equity_floor_pct: Decimal = Field(default=Decimal("0.85"), gt=Decimal("0"), lt=Decimal("1"))
+    # Peak-relative drawdown that engages EMERGENCY_STOP (manual reset).
+    # Replaces former absolute equity_floor_pct.
+    equity_dd_peak_pct: Decimal = Field(
+        default=Decimal("0.20"), gt=Decimal("0"), le=Decimal("0.50")
+    )
 
-    # ── Confidence mapping ────────────────────────────────────────────────────
+    # ── Loss-streak throttling (Q4) ───────────────────────────────────────────
+    # Multipliers monotonically decrease with streak; ≤1.0 always (never
+    # amplify).  Confidence multiplier may amplify above base, capped by
+    # ``max_position_risk_pct``.
+    loss_streak_multipliers: dict[int, Decimal] = Field(
+        default_factory=lambda: {
+            2: Decimal("0.75"),
+            3: Decimal("0.50"),
+            4: Decimal("0.30"),
+            5: Decimal("0.15"),
+        }
+    )
+    loss_streak_halt_threshold: int = Field(default=6, ge=3, le=20)
+
+    # ── Confidence mapping (Q-I1: derive Confidence from final_score) ─────────
     confidence_thresholds: dict[Confidence, Decimal] = Field(
         default_factory=lambda: {
             Confidence.HIGH: Decimal("0.75"),
@@ -150,16 +182,26 @@ class RiskConfig(BaseModel, frozen=True):
         }
     )
 
-    # ── Emergency protection ──────────────────────────────────────────────────
-    consecutive_loss_limit: int = Field(default=3, ge=1, le=100)
+    # ── Emergency protection (Q9) ─────────────────────────────────────────────
     data_disconnect_threshold_seconds: int = Field(default=60, ge=1, le=3600)
     broker_disconnect_threshold_seconds: int = Field(default=60, ge=1, le=3600)
-    flash_crash_threshold_pct: Decimal = Field(
-        default=Decimal("0.05"), gt=Decimal("0"), le=Decimal("0.50")
+    atr_spike_threshold: Decimal = Field(
+        default=Decimal("3.0"), gt=Decimal("1.0"), le=Decimal("100")
     )
+    # Account balance below this engages EMERGENCY_STOP (manual reset only).
+    balance_safety_threshold: Decimal = Field(default=Decimal("100"), ge=Decimal("0"))
     emergency_watcher_interval_seconds: int = Field(default=30, ge=1, le=600)
+    # Auto-reset TTLs per trigger (in seconds; None for manual-only).
+    daily_dd_auto_reset_seconds: int = Field(default=86400, ge=60, le=604800)
+    loss_streak_auto_reset_seconds: int = Field(default=86400, ge=60, le=604800)
+    pause_auto_reset_seconds: int = Field(default=3600, ge=60, le=86400)
+    # PAUSE may also auto-reset when atr_ratio drops below this (softer than
+    # ``atr_spike_threshold`` so we don't oscillate on the boundary).
+    pause_atr_clear_ratio: Decimal = Field(
+        default=Decimal("2.0"), gt=Decimal("1.0"), le=Decimal("100")
+    )
 
-    # ── Reservations ──────────────────────────────────────────────────────────
+    # ── Reservations (Q-C1 lifecycle preserved) ───────────────────────────────
     reservation_timeout_seconds: int = Field(default=60, ge=10, le=600)
     reservation_reaper_interval_seconds: int = Field(default=15, ge=1, le=120)
 
@@ -175,12 +217,15 @@ class RiskConfig(BaseModel, frozen=True):
     def _validate(self) -> RiskConfig:
         """Cross-field consistency checks.
 
-        * Each :class:`Confidence` level must have a multiplier defined.
-        * Each :class:`Confidence` level must have a score threshold defined.
-        * HIGH threshold must be > MEDIUM threshold > LOW threshold.
-        * max_position_risk_pct must be >= worst-case
-          ``base_risk_per_trade_pct * confidence_multipliers[HIGH]``.
-        * weekly_drawdown >= daily_drawdown, monthly >= weekly.
+        * Each :class:`Confidence` level must have a multiplier and threshold.
+        * HIGH threshold > MEDIUM threshold > LOW threshold.
+        * ``base_risk_per_trade_pct x max(confidence_multipliers)`` does not
+          exceed ``max_position_risk_pct`` (worst-case sizing must respect cap).
+        * Drawdown limits monotonically non-decreasing (daily ≤ weekly ≤ monthly).
+        * Loss-streak multipliers monotonically non-increasing in streak, all ≤ 1.0.
+        * ``loss_streak_halt_threshold`` strictly greater than the largest streak
+          present in ``loss_streak_multipliers`` (the ladder must terminate before
+          the halt).
         """
         for level in Confidence:
             if level not in self.confidence_multipliers:
@@ -215,6 +260,35 @@ class RiskConfig(BaseModel, frozen=True):
             raise ValueError("weekly_drawdown_limit_pct must be >= daily_drawdown_limit_pct")
         if self.monthly_drawdown_limit_pct < self.weekly_drawdown_limit_pct:
             raise ValueError("monthly_drawdown_limit_pct must be >= weekly_drawdown_limit_pct")
+
+        # Loss-streak ladder validation (Q4)
+        prev_mult = Decimal("1.0")
+        for streak in sorted(self.loss_streak_multipliers.keys()):
+            mult = self.loss_streak_multipliers[streak]
+            if streak < 2:
+                raise ValueError(
+                    f"loss_streak_multipliers keys must be >= 2 (streak 0/1 = no penalty), got {streak}"
+                )
+            if mult > Decimal("1.0"):
+                raise ValueError(
+                    f"loss_streak_multipliers[{streak}]={mult} > 1.0; multipliers must never amplify"
+                )
+            if mult < Decimal("0"):
+                raise ValueError(f"loss_streak_multipliers[{streak}]={mult} < 0")
+            if mult > prev_mult:
+                raise ValueError(
+                    f"loss_streak_multipliers must be monotonically non-increasing; "
+                    f"streak={streak} mult={mult} > prev={prev_mult}"
+                )
+            prev_mult = mult
+
+        if self.loss_streak_multipliers:
+            max_ladder_streak = max(self.loss_streak_multipliers.keys())
+            if self.loss_streak_halt_threshold <= max_ladder_streak:
+                raise ValueError(
+                    f"loss_streak_halt_threshold ({self.loss_streak_halt_threshold}) must be > "
+                    f"max ladder streak ({max_ladder_streak})"
+                )
 
         return self
 

@@ -8,20 +8,28 @@ breaking changes between iterations.
 from .config import RiskConfig
 from .dto import (
     AccountState,
+    CalculationBreakdown,
     ClosedTradeRecord,
     EmergencyState,
     EmergencyStateName,
     EmergencyTrigger,
     LimitsResult,
     OpenPositionRecord,
+    Order,
     RejectionReason,
+    RejectReason,
     ReservationRecord,
     ReservationState,
     RiskDecision,
     RiskOutcome,
     SizingResult,
 )
-from .emergency import EmergencyProtection, EmergencyTriggers, TriggerEvaluation
+from .emergency import (
+    CloseAllRequest,
+    EmergencyProtection,
+    EmergencyTriggers,
+    TriggerEvaluation,
+)
 from .exceptions import (
     EmergencyHaltError,
     InvariantViolationError,
@@ -37,6 +45,7 @@ from .exceptions import (
 from .limits import RiskLimits
 from .manager import RiskManager
 from .persistence import (
+    BootstrapMode,
     FileBasedRiskStatePersistence,
     InMemoryRiskStatePersistence,
     RiskStatePersistence,
@@ -47,6 +56,9 @@ from .state_tracker import RiskStateTracker
 
 __all__ = [
     "AccountState",
+    "BootstrapMode",
+    "CalculationBreakdown",
+    "CloseAllRequest",
     "ClosedTradeRecord",
     "EmergencyHaltError",
     "EmergencyProtection",
@@ -59,10 +71,12 @@ __all__ = [
     "InvariantViolationError",
     "LimitsResult",
     "OpenPositionRecord",
+    "Order",
     "PersistenceCorruptedError",
     "PersistenceError",
     "PositionSizer",
     "ReconciliationError",
+    "RejectReason",
     "RejectionReason",
     "ReservationNotFoundError",
     "ReservationRecord",

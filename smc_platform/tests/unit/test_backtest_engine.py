@@ -767,7 +767,7 @@ class TestRiskManagerBacktestIntegration:
             config=RiskConfig(
                 max_concurrent_positions=10,
                 max_position_per_symbol_pct=Decimal("0.50"),
-                base_risk_per_trade_pct=Decimal("0.01"),
+                base_risk_per_trade_pct=Decimal("0.005"),
             ),
             broker=broker,
             market_data=data,
@@ -817,7 +817,7 @@ class TestRiskManagerBacktestIntegration:
             config=RiskConfig(
                 max_concurrent_positions=10,
                 max_position_per_symbol_pct=Decimal("0.001"),  # 0.1% — too tight
-                base_risk_per_trade_pct=Decimal("0.01"),
+                base_risk_per_trade_pct=Decimal("0.005"),
             ),
             broker=broker,
             market_data=data,
@@ -869,7 +869,8 @@ class TestRiskManagerBacktestIntegration:
             config=RiskConfig(
                 max_concurrent_positions=10,
                 max_position_per_symbol_pct=Decimal("0.50"),
-                consecutive_loss_limit=1,  # Halt after just one loss
+                loss_streak_halt_threshold=6,  # Halt after 6 losses (spec default)
+                loss_streak_multipliers={2: Decimal("0.75"), 3: Decimal("0.5")},
             ),
             broker=broker,
             market_data=data,

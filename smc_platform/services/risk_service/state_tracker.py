@@ -96,7 +96,6 @@ class RiskStateTracker:
         self._lock = asyncio.Lock()
         self._equity: Decimal = initial_equity
         self._balance: Decimal = initial_equity
-        self._equity_hwm: Decimal = initial_equity
 
         now = clock()
         self._daily_boundary_at: datetime = _utc_day_start(now)
@@ -106,8 +105,15 @@ class RiskStateTracker:
         self._daily_pnl: Decimal = Decimal("0")
         self._weekly_pnl: Decimal = Decimal("0")
         self._monthly_pnl: Decimal = Decimal("0")
+        # Q3/Q6: count of APPROVED → CONFIRMED positions opened in the current
+        # UTC day.  Reset at UTC midnight together with daily_pnl.
+        self._new_positions_today: int = 0
 
         self._consecutive_losses: int = 0
+
+        # Peak-equity tracking (Q5 spec) — for relative DD.
+        self._peak_equity: Decimal = initial_equity
+        self._peak_equity_at: datetime = now
 
         self._open_positions: dict[str, OpenPositionRecord] = {}
         self._reservations: dict[str, ReservationRecord] = {}
@@ -122,16 +128,26 @@ class RiskStateTracker:
         for the full ``evaluate`` lifecycle so all components see identical
         state.
 
-        Boundary refresh: if a UTC day/week/month boundary has been
-        crossed since the last snapshot, the corresponding P&L accumulator
-        is reset to zero *before* the snapshot is built.
+        Boundary refresh: if a UTC day/week/month boundary has been crossed
+        since the last snapshot, the corresponding P&L accumulator and the
+        ``new_positions_today`` counter are reset before the snapshot.
+
+        Expired-reservation cleanup (R3): stale PENDING reservations older
+        than ``reservation_timeout_seconds`` are transitioned to EXPIRED
+        in-line, so portfolio risk and concurrency counts in the snapshot
+        do not include zombie reservations.  This eliminates the reaper
+        cadence dependency for read-consistency.
         """
         async with self._lock:
+            now = self._clock()
             self._refresh_boundaries_locked()
+            self._expire_stale_reservations_locked(now)
             return AccountState(
                 equity=self._equity,
                 balance=self._balance,
-                equity_high_water_mark=self._equity_hwm,
+                equity_high_water_mark=self._peak_equity,
+                peak_equity=self._peak_equity,
+                peak_equity_at=self._peak_equity_at,
                 open_positions=tuple(
                     sorted(
                         self._open_positions.values(),
@@ -152,7 +168,8 @@ class RiskStateTracker:
                 weekly_pnl=self._weekly_pnl,
                 monthly_pnl=self._monthly_pnl,
                 consecutive_losses=self._consecutive_losses,
-                snapshot_at=self._clock(),
+                new_positions_today=self._new_positions_today,
+                snapshot_at=now,
             )
 
     # ── Reservation lifecycle (Q-C1) ──────────────────────────────────────────
@@ -197,6 +214,9 @@ class RiskStateTracker:
         broker fill and may differ slightly from the sizer's plan.
         """
         async with self._lock:
+            # Refresh boundaries first so a midnight crossover during the
+            # operation doesn't leave the counter in the previous day.
+            self._refresh_boundaries_locked()
             r = self._reservations.get(reservation_id)
             if r is None:
                 raise ReservationNotFoundError(reservation_id)
@@ -219,6 +239,8 @@ class RiskStateTracker:
                 opened_at=opened_at,
             )
             self._open_positions[position_id] = position
+            # Q6: increment daily-new-positions counter on successful fill.
+            self._new_positions_today += 1
             self._reservations[reservation_id] = r.model_copy(
                 update={"state": ReservationState.CONFIRMED}
             )
@@ -255,17 +277,8 @@ class RiskStateTracker:
         Returns:
             List of reservation ids that were expired in this call.
         """
-        threshold = now - timedelta(seconds=self._config.reservation_timeout_seconds)
-        expired: list[str] = []
         async with self._lock:
-            for rid, r in list(self._reservations.items()):
-                if r.state != ReservationState.PENDING:
-                    continue
-                if r.created_at <= threshold:
-                    self._reservations[rid] = r.model_copy(
-                        update={"state": ReservationState.EXPIRED}
-                    )
-                    expired.append(rid)
+            expired = self._expire_stale_reservations_locked(now)
         if expired:
             log.warning(
                 "risk_reservations_expired",
@@ -273,6 +286,22 @@ class RiskStateTracker:
                 reservation_ids=expired,
                 timeout_seconds=self._config.reservation_timeout_seconds,
             )
+        return expired
+
+    def _expire_stale_reservations_locked(self, now: datetime) -> list[str]:
+        """Expire PENDING reservations older than the timeout (caller holds lock).
+
+        Shared between :meth:`snapshot` (R3 — cleanup before read) and
+        :meth:`expire_stale_reservations` (background reaper path).
+        """
+        threshold = now - timedelta(seconds=self._config.reservation_timeout_seconds)
+        expired: list[str] = []
+        for rid, r in list(self._reservations.items()):
+            if r.state != ReservationState.PENDING:
+                continue
+            if r.created_at <= threshold:
+                self._reservations[rid] = r.model_copy(update={"state": ReservationState.EXPIRED})
+                expired.append(rid)
         return expired
 
     async def purge_terminal_reservations(self, retain_last: int = 100) -> int:
@@ -308,8 +337,9 @@ class RiskStateTracker:
 
             self._equity += record.realized_pnl
             self._balance += record.realized_pnl
-            if self._equity > self._equity_hwm:
-                self._equity_hwm = self._equity
+            if self._equity > self._peak_equity:
+                self._peak_equity = self._equity
+                self._peak_equity_at = self._clock()
 
             self._daily_pnl += record.realized_pnl
             self._weekly_pnl += record.realized_pnl
@@ -351,8 +381,9 @@ class RiskStateTracker:
         async with self._lock:
             self._equity = equity
             self._balance = balance
-            if equity > self._equity_hwm:
-                self._equity_hwm = equity
+            if equity > self._peak_equity:
+                self._peak_equity = equity
+                self._peak_equity_at = self._clock()
 
     # ── Emergency state ──────────────────────────────────────────────────────
 
@@ -371,7 +402,9 @@ class RiskStateTracker:
         async with self._lock:
             now = self._clock()
             return RiskStateSnapshot(
-                equity_high_water_mark=self._equity_hwm,
+                equity_high_water_mark=self._peak_equity,
+                peak_equity=self._peak_equity,
+                peak_equity_at=self._peak_equity_at,
                 daily_pnl=self._daily_pnl,
                 weekly_pnl=self._weekly_pnl,
                 monthly_pnl=self._monthly_pnl,
@@ -379,6 +412,7 @@ class RiskStateTracker:
                 weekly_boundary_at=self._weekly_boundary_at,
                 monthly_boundary_at=self._monthly_boundary_at,
                 consecutive_losses=self._consecutive_losses,
+                new_positions_today=self._new_positions_today,
                 open_positions=tuple(self._open_positions.values()),
                 pending_reservations=tuple(
                     r for r in self._reservations.values() if r.state == ReservationState.PENDING
@@ -388,11 +422,19 @@ class RiskStateTracker:
             )
 
     async def restore_from_snapshot(self, snap: RiskStateSnapshot) -> None:
-        """Overwrite in-memory state with *snap*."""
+        """Overwrite in-memory state with *snap*.
+
+        Note: MIGRATION-mode snapshots (v1 → v2) carry ``peak_equity_at ==
+        saved_at`` as a best-effort approximation; the original peak
+        timestamp is lost.  See :class:`BootstrapMode` for the migration
+        contract.
+        """
         async with self._lock:
-            self._equity_hwm = snap.equity_high_water_mark
-            self._equity = snap.equity_high_water_mark
-            self._balance = snap.equity_high_water_mark
+            self._peak_equity = snap.peak_equity
+            self._peak_equity_at = snap.peak_equity_at
+            self._equity = snap.peak_equity
+            self._balance = snap.peak_equity
+            self._new_positions_today = snap.new_positions_today
             self._daily_pnl = snap.daily_pnl
             self._weekly_pnl = snap.weekly_pnl
             self._monthly_pnl = snap.monthly_pnl
@@ -419,6 +461,8 @@ class RiskStateTracker:
         if new_day > self._daily_boundary_at:
             self._daily_pnl = Decimal("0")
             self._daily_boundary_at = new_day
+            # Reset the daily-new-positions counter at UTC midnight (Q6).
+            self._new_positions_today = 0
         if new_week > self._weekly_boundary_at:
             self._weekly_pnl = Decimal("0")
             self._weekly_boundary_at = new_week
@@ -434,7 +478,7 @@ class RiskStateTracker:
 
     @property
     def equity_high_water_mark(self) -> Decimal:
-        return self._equity_hwm
+        return self._peak_equity
 
     @property
     def consecutive_losses(self) -> int:

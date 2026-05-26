@@ -17,6 +17,7 @@ import tempfile
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime
 from decimal import Decimal
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -32,29 +33,52 @@ from .dto import (
 )
 from .exceptions import PersistenceCorruptedError, PersistenceError
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
+
+
+class BootstrapMode(StrEnum):
+    """Bootstrap mode for :class:`RiskStateTracker` initialisation (R1).
+
+    * ``FRESH``: clean start; peak_equity = initial_equity at boot.
+    * ``RESTORE``: snapshot is at current schema version with peak_equity
+      explicitly persisted; restore as-is.
+    * ``MIGRATION``: snapshot is at an older schema version lacking
+      peak_equity_at; peak_equity = max(current_equity, snapshot.peak)
+      with audit-log WARNING.
+    """
+
+    FRESH = "FRESH"
+    RESTORE = "RESTORE"
+    MIGRATION = "MIGRATION"
 
 
 class RiskStateSnapshot:
-    """Serialisable risk-state payload.
+    """Serialisable risk-state payload (schema v2).
 
     Plain attribute-bag rather than a Pydantic model because the persistence
     layer needs full control over serialisation (custom Decimal/datetime
     handling, hash embedding).
 
     Attributes:
-        equity_high_water_mark: All-time peak equity.
+        equity_high_water_mark: Alias of ``peak_equity`` (kept for v1 compat).
+        peak_equity: All-time peak equity.
+        peak_equity_at: Timestamp of the peak (new in v2).
         daily_pnl, weekly_pnl, monthly_pnl: Realised P&L since boundaries.
         daily_boundary_at, weekly_boundary_at, monthly_boundary_at: UTC
             boundary timestamps the current P&L accumulators reset against.
         consecutive_losses: Count of consecutive losing closed trades.
+        new_positions_today: Counter for daily new-positions limit (Q6).
         open_positions: Snapshot of in-memory ``OpenPositionRecord`` list.
         pending_reservations: Snapshot of pending reservations.
         emergency_state: Snapshot of emergency state.
         saved_at: When the snapshot was written.
+        bootstrap_mode_on_load: Set by :meth:`load` to indicate whether the
+            payload came from a v1 (MIGRATION) or v2 (RESTORE) file.  Not
+            persisted; informational only.
     """
 
     __slots__ = (
+        "bootstrap_mode_on_load",
         "consecutive_losses",
         "daily_boundary_at",
         "daily_pnl",
@@ -62,7 +86,10 @@ class RiskStateSnapshot:
         "equity_high_water_mark",
         "monthly_boundary_at",
         "monthly_pnl",
+        "new_positions_today",
         "open_positions",
+        "peak_equity",
+        "peak_equity_at",
         "pending_reservations",
         "saved_at",
         "weekly_boundary_at",
@@ -84,8 +111,16 @@ class RiskStateSnapshot:
         pending_reservations: tuple[ReservationRecord, ...],
         emergency_state: EmergencyState,
         saved_at: datetime,
+        peak_equity: Decimal | None = None,
+        peak_equity_at: datetime | None = None,
+        new_positions_today: int = 0,
+        bootstrap_mode_on_load: BootstrapMode = BootstrapMode.RESTORE,
     ) -> None:
-        self.equity_high_water_mark = equity_high_water_mark
+        # ``equity_high_water_mark`` and ``peak_equity`` are unified; accept
+        # either, prefer explicit peak_equity if given.
+        self.peak_equity = peak_equity if peak_equity is not None else equity_high_water_mark
+        self.equity_high_water_mark = self.peak_equity
+        self.peak_equity_at = peak_equity_at if peak_equity_at is not None else saved_at
         self.daily_pnl = daily_pnl
         self.weekly_pnl = weekly_pnl
         self.monthly_pnl = monthly_pnl
@@ -93,10 +128,12 @@ class RiskStateSnapshot:
         self.weekly_boundary_at = weekly_boundary_at
         self.monthly_boundary_at = monthly_boundary_at
         self.consecutive_losses = consecutive_losses
+        self.new_positions_today = new_positions_today
         self.open_positions = open_positions
         self.pending_reservations = pending_reservations
         self.emergency_state = emergency_state
         self.saved_at = saved_at
+        self.bootstrap_mode_on_load = bootstrap_mode_on_load
 
 
 class RiskStatePersistence(ABC):
@@ -201,19 +238,40 @@ def _reservation_from_json(d: dict[str, Any]) -> ReservationRecord:
 
 
 def _emergency_to_json(e: EmergencyState) -> dict[str, Any]:
+    # Persist using both old (v1 compat) and new (v2 canonical) names.
     return {
-        "name": e.name.value,
-        "trigger": e.trigger.value if e.trigger else None,
-        "engaged_at": _datetime_to_iso(e.engaged_at) if e.engaged_at else None,
+        # v2 canonical
+        "halt_level": e.halt_level.value,
+        "triggered_by": [t.value for t in e.triggered_by],
+        "state_since": _datetime_to_iso(e.state_since) if e.state_since else None,
+        "auto_reset_at": _datetime_to_iso(e.auto_reset_at) if e.auto_reset_at else None,
+        # v1 compat (so v1-only readers don't crash)
+        "name": e.halt_level.value,
+        "trigger": e.triggered_by[0].value if e.triggered_by else None,
+        "engaged_at": _datetime_to_iso(e.state_since) if e.state_since else None,
         "details": dict(e.details),
     }
 
 
 def _emergency_from_json(d: dict[str, Any]) -> EmergencyState:
+    # Prefer v2 canonical fields; fall back to v1 names for migration.
+    halt_level = EmergencyStateName(d.get("halt_level") or d["name"])
+    triggered_by_list = d.get("triggered_by")
+    triggered_by: tuple[EmergencyTrigger, ...]
+    if triggered_by_list is None:
+        # v1: at most one trigger
+        triggered_by = (EmergencyTrigger(d["trigger"]),) if d.get("trigger") else ()
+    else:
+        triggered_by = tuple(EmergencyTrigger(t) for t in triggered_by_list)
+    state_since_raw = d.get("state_since") or d.get("engaged_at")
+    state_since = _iso_to_datetime(state_since_raw) if state_since_raw else None
+    auto_reset_raw = d.get("auto_reset_at")
+    auto_reset_at = _iso_to_datetime(auto_reset_raw) if auto_reset_raw else None
     return EmergencyState(
-        name=EmergencyStateName(d["name"]),
-        trigger=EmergencyTrigger(d["trigger"]) if d.get("trigger") else None,
-        engaged_at=_iso_to_datetime(d["engaged_at"]) if d.get("engaged_at") else None,
+        halt_level=halt_level,
+        triggered_by=triggered_by,
+        state_since=state_since,
+        auto_reset_at=auto_reset_at,
         details=dict(d.get("details", {})),
     )
 
@@ -221,7 +279,11 @@ def _emergency_from_json(d: dict[str, Any]) -> EmergencyState:
 def _serialise(snapshot: RiskStateSnapshot) -> dict[str, Any]:
     return {
         "schema_version": _SCHEMA_VERSION,
-        "equity_high_water_mark": _decimal_to_str(snapshot.equity_high_water_mark),
+        "peak_equity": _decimal_to_str(snapshot.peak_equity),
+        "peak_equity_at": _datetime_to_iso(snapshot.peak_equity_at),
+        # ``equity_high_water_mark`` kept under both keys for forward-compat
+        # readers that haven't been bumped.
+        "equity_high_water_mark": _decimal_to_str(snapshot.peak_equity),
         "daily_pnl": _decimal_to_str(snapshot.daily_pnl),
         "weekly_pnl": _decimal_to_str(snapshot.weekly_pnl),
         "monthly_pnl": _decimal_to_str(snapshot.monthly_pnl),
@@ -229,6 +291,7 @@ def _serialise(snapshot: RiskStateSnapshot) -> dict[str, Any]:
         "weekly_boundary_at": _datetime_to_iso(snapshot.weekly_boundary_at),
         "monthly_boundary_at": _datetime_to_iso(snapshot.monthly_boundary_at),
         "consecutive_losses": snapshot.consecutive_losses,
+        "new_positions_today": snapshot.new_positions_today,
         "open_positions": [_open_position_to_json(p) for p in snapshot.open_positions],
         "pending_reservations": [_reservation_to_json(r) for r in snapshot.pending_reservations],
         "emergency_state": _emergency_to_json(snapshot.emergency_state),
@@ -237,13 +300,33 @@ def _serialise(snapshot: RiskStateSnapshot) -> dict[str, Any]:
 
 
 def _deserialise(payload: dict[str, Any]) -> RiskStateSnapshot:
+    """Restore a snapshot.  Accepts v1 (migration) and v2 (restore)."""
     version = payload.get("schema_version")
-    if version != _SCHEMA_VERSION:
+    if version not in (1, 2):
         raise PersistenceCorruptedError(
-            f"unsupported schema_version: got {version}, expected {_SCHEMA_VERSION}"
+            f"unsupported schema_version: got {version}, expected 1 or 2"
         )
+
+    # Common fields (present in both versions).
+    hwm = _str_to_decimal(payload["equity_high_water_mark"])
+    saved_at = _iso_to_datetime(payload["saved_at"])
+
+    if version == 2:
+        peak_equity = _str_to_decimal(payload.get("peak_equity", payload["equity_high_water_mark"]))
+        peak_at = _iso_to_datetime(payload["peak_equity_at"])
+        new_today = int(payload.get("new_positions_today", 0))
+        bootstrap = BootstrapMode.RESTORE
+    else:
+        # v1: no peak_equity_at, no new_positions_today.  Migration mode.
+        peak_equity = hwm
+        peak_at = saved_at
+        new_today = 0
+        bootstrap = BootstrapMode.MIGRATION
+
     return RiskStateSnapshot(
-        equity_high_water_mark=_str_to_decimal(payload["equity_high_water_mark"]),
+        equity_high_water_mark=hwm,
+        peak_equity=peak_equity,
+        peak_equity_at=peak_at,
         daily_pnl=_str_to_decimal(payload["daily_pnl"]),
         weekly_pnl=_str_to_decimal(payload["weekly_pnl"]),
         monthly_pnl=_str_to_decimal(payload["monthly_pnl"]),
@@ -251,6 +334,7 @@ def _deserialise(payload: dict[str, Any]) -> RiskStateSnapshot:
         weekly_boundary_at=_iso_to_datetime(payload["weekly_boundary_at"]),
         monthly_boundary_at=_iso_to_datetime(payload["monthly_boundary_at"]),
         consecutive_losses=int(payload["consecutive_losses"]),
+        new_positions_today=new_today,
         open_positions=tuple(
             _open_position_from_json(p) for p in payload.get("open_positions", [])
         ),
@@ -258,7 +342,8 @@ def _deserialise(payload: dict[str, Any]) -> RiskStateSnapshot:
             _reservation_from_json(r) for r in payload.get("pending_reservations", [])
         ),
         emergency_state=_emergency_from_json(payload["emergency_state"]),
-        saved_at=_iso_to_datetime(payload["saved_at"]),
+        saved_at=saved_at,
+        bootstrap_mode_on_load=bootstrap,
     )
 
 

@@ -36,7 +36,6 @@ from smc_platform.services.risk_service import (
     ClosedTradeRecord,
     RiskDecision,
     RiskManager,
-    RiskOutcome,
 )
 from smc_platform.services.signal_service.memory import (
     InMemoryRepository,
@@ -327,10 +326,7 @@ class NaiveBacktestEngine:
                             no_trades.append(self._make_position_open_record(result, candle))
                         elif self._risk_manager is not None:
                             decision = await self._risk_manager.evaluate(result)
-                            if (
-                                decision.outcome == RiskOutcome.APPROVED
-                                and decision.quantity is not None
-                            ):
+                            if decision.outcome == "APPROVED" and decision.quantity is not None:
                                 pending_signal = result
                                 pending_position_size = decision.quantity
                                 pending_reservation_id = decision.reservation_id

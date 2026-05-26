@@ -1,9 +1,10 @@
-"""Pure trigger evaluation — no I/O, no state.
+"""Pure trigger evaluation - no I/O, no state.
 
 :class:`EmergencyTriggers` consumes a snapshot (account state + provider
-heartbeats + clock) and produces a :class:`TriggerEvaluation` listing every
-trigger that currently fires.  :class:`EmergencyProtection` is responsible
-for translating these into state transitions and side-effects.
+heartbeats + clock + optional ATR ratio) and produces a
+:class:`TriggerEvaluation` listing every trigger that currently fires.
+:class:`EmergencyProtection` translates these into state transitions and
+side-effects.
 """
 
 from __future__ import annotations
@@ -45,18 +46,13 @@ class EmergencyTriggers:
         state: AccountState,
         broker_heartbeat_at: datetime,
         data_heartbeat_at: datetime,
+        atr_ratio: Decimal | None = None,
     ) -> TriggerEvaluation:
-        """Return all currently-firing triggers.
-
-        Args:
-            now: Reference UTC time.
-            state: Immutable account snapshot.
-            broker_heartbeat_at: Last successful broker exchange.
-            data_heartbeat_at: Last successful market-data exchange.
-        """
+        """Return all currently-firing triggers."""
         fired: list[EmergencyTrigger] = []
         details: dict[str, str] = {}
 
+        # Disconnect triggers
         broker_gap = (now - broker_heartbeat_at).total_seconds()
         if broker_gap > self._config.broker_disconnect_threshold_seconds:
             fired.append(EmergencyTrigger.BROKER_DISCONNECTED)
@@ -67,24 +63,61 @@ class EmergencyTriggers:
             fired.append(EmergencyTrigger.DATA_DISCONNECTED)
             details["data_gap_seconds"] = format(data_gap, ".1f")
 
-        if state.consecutive_losses >= self._config.consecutive_loss_limit:
+        # Consecutive losses (Q4 halt at 6+)
+        if state.consecutive_losses >= self._config.loss_streak_halt_threshold:
             fired.append(EmergencyTrigger.CONSECUTIVE_LOSS_LIMIT)
             details["consecutive_losses"] = str(state.consecutive_losses)
 
-        if state.equity_high_water_mark > Decimal("0"):
-            equity_ratio = state.equity / state.equity_high_water_mark
-            if equity_ratio < self._config.equity_floor_pct:
-                fired.append(EmergencyTrigger.EQUITY_FLOOR_BREACHED)
-                details["equity_ratio"] = format(equity_ratio, "f")
+        # Peak-relative equity DD (Q5: >20% from peak -> EMERGENCY_STOP)
+        if state.peak_equity > Decimal("0"):
+            dd_pct = state.equity_dd_from_peak_pct
+            if dd_pct >= self._config.equity_dd_peak_pct:
+                fired.append(EmergencyTrigger.EQUITY_DD_PEAK)
+                details["equity_dd_pct"] = format(dd_pct, "f")
 
-        if state.daily_pnl < Decimal("0") and state.equity > Decimal("0"):
-            loss = -state.daily_pnl
-            period_start_equity = state.equity - state.daily_pnl
-            if period_start_equity > Decimal("0"):
-                dd_pct = loss / period_start_equity
-                if dd_pct >= self._config.daily_drawdown_limit_pct:
-                    fired.append(EmergencyTrigger.DAILY_DRAWDOWN_BREACHED)
-                    details["daily_drawdown_pct"] = format(dd_pct, "f")
+        # Balance below safety threshold (Q9 -> EMERGENCY_STOP)
+        if state.balance < self._config.balance_safety_threshold:
+            fired.append(EmergencyTrigger.BALANCE_THRESHOLD)
+            details["balance"] = format(state.balance, "f")
+            details["balance_safety_threshold"] = format(self._config.balance_safety_threshold, "f")
+
+        # Period drawdown triggers (Q5: daily/weekly/monthly)
+        for period, period_pnl, limit_pct, trigger in (
+            (
+                "daily",
+                state.daily_pnl,
+                self._config.daily_drawdown_limit_pct,
+                EmergencyTrigger.DAILY_DRAWDOWN_BREACHED,
+            ),
+            (
+                "weekly",
+                state.weekly_pnl,
+                self._config.weekly_drawdown_limit_pct,
+                EmergencyTrigger.WEEKLY_DRAWDOWN_BREACHED,
+            ),
+            (
+                "monthly",
+                state.monthly_pnl,
+                self._config.monthly_drawdown_limit_pct,
+                EmergencyTrigger.MONTHLY_DRAWDOWN_BREACHED,
+            ),
+        ):
+            if period_pnl >= Decimal("0") or state.equity <= Decimal("0"):
+                continue
+            loss = -period_pnl
+            period_start_equity = state.equity - period_pnl
+            if period_start_equity <= Decimal("0"):
+                continue
+            dd_pct = loss / period_start_equity
+            if dd_pct >= limit_pct:
+                fired.append(trigger)
+                details[f"{period}_drawdown_pct"] = format(dd_pct, "f")
+
+        # ATR spike (Q9 -> PAUSE)
+        if atr_ratio is not None and atr_ratio >= self._config.atr_spike_threshold:
+            fired.append(EmergencyTrigger.ATR_SPIKE)
+            details["atr_ratio"] = format(atr_ratio, "f")
+            details["atr_spike_threshold"] = format(self._config.atr_spike_threshold, "f")
 
         return TriggerEvaluation(fired=tuple(fired), details=details)
 
@@ -92,8 +125,8 @@ class EmergencyTriggers:
     def watcher_interval(config: RiskConfig) -> int:
         """Recommended background watcher cadence.
 
-        Returns ``min(data, broker) / 2`` (Nyquist) but never above the
-        configured ``emergency_watcher_interval_seconds`` cap.
+        Returns ``min(data, broker) / 2`` (Nyquist) capped by
+        ``emergency_watcher_interval_seconds``.
         """
         nyquist = (
             min(

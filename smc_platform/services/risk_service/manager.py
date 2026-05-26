@@ -31,6 +31,7 @@ import hashlib
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
 import structlog
 
@@ -43,14 +44,15 @@ from smc_platform.shared.interfaces.market_data import MarketDataProvider
 from .config import RiskConfig
 from .dto import (
     AccountState,
+    CalculationBreakdown,
     ClosedTradeRecord,
     EmergencyState,
     OpenPositionRecord,
-    RejectionReason,
+    Order,
+    RejectReason,
     ReservationRecord,
     ReservationState,
     RiskDecision,
-    RiskOutcome,
 )
 from .emergency import EmergencyProtection, EmergencyTriggers
 from .exceptions import (
@@ -208,12 +210,15 @@ class RiskManager:
             equity=tracker.equity,
             balance=tracker.equity,
             equity_high_water_mark=tracker.equity_high_water_mark,
+            peak_equity=tracker.equity_high_water_mark,
+            peak_equity_at=now,
             open_positions=(),
             pending_reservations=(),
             daily_pnl=Decimal("0"),
             weekly_pnl=Decimal("0"),
             monthly_pnl=Decimal("0"),
             consecutive_losses=tracker.consecutive_losses,
+            new_positions_today=0,
             snapshot_at=now,
         )
 
@@ -228,11 +233,16 @@ class RiskManager:
             snap = await self._persistence.load()
             if snap is not None:
                 await self._state.restore_from_snapshot(snap)
+                # Restore emergency state into protection layer (R5 — emergency
+                # state survives restart).  Manual reset still required.
+                self._emergency._current = snap.emergency_state
                 log.info(
                     "risk_state_restored_from_snapshot",
                     consecutive_losses=snap.consecutive_losses,
                     open_positions=len(snap.open_positions),
                     pending_reservations=len(snap.pending_reservations),
+                    emergency_halt_level=snap.emergency_state.halt_level.value,
+                    bootstrap_mode=snap.bootstrap_mode_on_load.value,
                 )
 
         await self._reconcile_with_broker()
@@ -326,57 +336,98 @@ class RiskManager:
                 )
             )
 
-    # ── Core evaluate ────────────────────────────────────────────────────────
+    # ── Core evaluate (spec'd 12-step algorithm) ──────────────────────────────
 
-    async def evaluate(self, signal: TradingSignal) -> RiskDecision:
+    async def evaluate(
+        self,
+        signal: TradingSignal,
+        current_atr_ratio: Decimal = Decimal("1"),
+    ) -> RiskDecision:
         """Evaluate *signal* and either APPROVE (registering a reservation)
         or REJECT.
 
-        Implements Q-C2 snapshot isolation and Q-C1 pessimistic
-        reservation under a single atomic gate (the state tracker's lock
-        for reservation insertion).
+        Args:
+            signal: Trading signal to evaluate.
+            current_atr_ratio: Current ATR / baseline ATR ratio for the
+                signal's symbol+timeframe (Q-I3 alt: caller provides).
+                Default ``1`` (= normal) when ATR feed not wired.
+
+        Algorithm (spec order):
+
+        1. Build snapshot (Q-C2 — single lock acquisition).
+        2. Emergency.tick(now, atr_ratio) using snapshot fields.
+           Reject if halt level blocks new entries.
+        3. Short-allowed check.
+        4. Excessive loss streak (>= halt threshold) reject.
+        5. Symbol info (cached).
+        6. Sizer.calculate_size (with multipliers).
+        7. Sizer rejection paths (INVALID_SL_DISTANCE, BELOW_MIN_SIZE,
+           EXCESSIVE_LOSS_STREAK, etc.).
+        8. Build proposed Order DTO.
+        9. ExposureLimits.check_all -> first failing reason.
+        10. Add pending reservation (Q-C1).
+        11. Post-reservation concurrency recheck.
+        12. Return APPROVED RiskDecision.
         """
         decided_at = self._clock()
+        confidence = self._config.derive_confidence(signal.final_score)
 
-        # ── 1. Emergency check (synchronous evaluation) ────────────────────
-        await self._emergency.evaluate_now()
-        if not self._emergency.allows_new_entries():
-            emergency_state = self._emergency.current_state
-            return self._make_rejection(
-                signal=signal,
-                reason=self._emergency.rejection_reason() or RejectionReason.EMERGENCY_HALT_NEW,
-                decided_at=decided_at,
-                emergency_state=emergency_state,
-                confidence=self._config.derive_confidence(signal.final_score),
-            )
-
-        emergency_state = self._emergency.current_state
-
-        # ── 2. Build snapshot (Q-C2) ──────────────────────────────────────
+        # 1. Build snapshot first (R4 — atomicity)
         state = await self._state.snapshot()
 
-        # ── 3. Symbol info (cached) ───────────────────────────────────────
+        # 2. Emergency check using snapshot context + atr_ratio (R2)
+        await self._emergency.tick(now=decided_at, atr_ratio=current_atr_ratio)
+        emergency_state = self._emergency.current_state
+        if not self._emergency.allows_new_entries():
+            return self._make_rejection(
+                signal=signal,
+                reason=self._emergency.rejection_reason() or RejectReason.EMERGENCY_HALT_ALL,
+                reject_details=dict(emergency_state.details),
+                decided_at=decided_at,
+                emergency_state=emergency_state,
+                confidence=confidence,
+                state_snapshot=state,
+            )
+
+        # 3. Excessive loss streak (Q4) - hard reject before sizing
+        if state.consecutive_losses >= self._config.loss_streak_halt_threshold:
+            return self._make_rejection(
+                signal=signal,
+                reason=RejectReason.EXCESSIVE_LOSS_STREAK,
+                reject_details={"consecutive_losses": str(state.consecutive_losses)},
+                decided_at=decided_at,
+                emergency_state=emergency_state,
+                confidence=confidence,
+                state_snapshot=state,
+            )
+
+        # 4. Symbol info + short permission
         symbol_info = await self._symbol_cache.get(signal.symbol)
         is_short_allowed = await self._broker.is_short_allowed(signal.symbol)
 
-        # ── 4. Sizing ─────────────────────────────────────────────────────
+        # 5. Sizing
         sized = self._sizer.size(
             signal=signal,
             equity=state.equity,
             balance=state.balance,
             symbol_info=symbol_info,
+            consecutive_losses=state.consecutive_losses,
         )
         if not sized.approved:
             return self._make_rejection(
                 signal=signal,
-                reason=sized.reason or RejectionReason.INVALID_SIGNAL,
+                reason=sized.reason or RejectReason.INVALID_SIGNAL,
+                reject_details={},
                 decided_at=decided_at,
                 emergency_state=emergency_state,
                 confidence=sized.confidence,
-                breakdown=sized.breakdown,
+                state_snapshot=state,
+                calculation_breakdown=sized.calculation_breakdown,
+                applied_multipliers=sized.applied_multipliers,
+                multipliers_breakdown=sized.multipliers_breakdown,
             )
 
-        # ── 5. Limits ─────────────────────────────────────────────────────
+        # 6. Limits check
         limit_result = self._limits.check(
             signal=signal,
             sized=sized,
@@ -386,17 +437,18 @@ class RiskManager:
         if not limit_result.approved:
             return self._make_rejection(
                 signal=signal,
-                reason=limit_result.reason or RejectionReason.RR_BELOW_MIN,
+                reason=limit_result.reason or RejectReason.RR_BELOW_MIN,
+                reject_details=dict(limit_result.details),
                 decided_at=decided_at,
                 emergency_state=emergency_state,
                 confidence=sized.confidence,
-                breakdown=sized.breakdown,
+                state_snapshot=state,
+                calculation_breakdown=sized.calculation_breakdown,
+                applied_multipliers=sized.applied_multipliers,
+                multipliers_breakdown=sized.multipliers_breakdown,
             )
 
-        # ── 6. Reserve under lock (Q-C1) ──────────────────────────────────
-        # Recheck concurrency under the lock to defeat the race: another
-        # APPROVED evaluate could have inserted a reservation between
-        # snapshot() and now.
+        # 7. Reserve under lock (Q-C1)
         reservation_id = self._build_order_id(signal.signal_id, decided_at)
         reservation = ReservationRecord(
             reservation_id=reservation_id,
@@ -409,57 +461,72 @@ class RiskManager:
             state=ReservationState.PENDING,
             created_at=decided_at,
         )
-        # Atomic gate — defeat race-window from Q-C1 adversarial scenario.
-        # We hold the tracker's lock implicitly via add_pending_reservation;
-        # *and* we recheck concurrency / per-symbol concentration with the
-        # *post-reservation* projection.
         try:
             await self._state.add_pending_reservation(reservation)
         except Exception:  # pragma: no cover — duplicate id
-            log.exception(
-                "risk_reservation_insert_failed",
-                reservation_id=reservation_id,
-            )
+            log.exception("risk_reservation_insert_failed", reservation_id=reservation_id)
             return self._make_rejection(
                 signal=signal,
-                reason=RejectionReason.INVALID_SIGNAL,
+                reason=RejectReason.INVALID_SIGNAL,
+                reject_details={"reservation_id": reservation_id, "error": "duplicate"},
                 decided_at=decided_at,
                 emergency_state=emergency_state,
                 confidence=sized.confidence,
-                breakdown=sized.breakdown,
+                state_snapshot=state,
+                calculation_breakdown=sized.calculation_breakdown,
+                applied_multipliers=sized.applied_multipliers,
+                multipliers_breakdown=sized.multipliers_breakdown,
             )
 
-        # Post-insertion recheck under fresh snapshot.
+        # 8. Post-insertion concurrency recheck (Q-C1 race-window defeat)
         post_state = await self._state.snapshot()
         effective = len(post_state.open_positions) + len(post_state.pending_reservations)
         if effective > self._config.max_concurrent_positions:
             await self._state.cancel_reservation(reservation_id, reason="post_recheck_concurrency")
             return self._make_rejection(
                 signal=signal,
-                reason=RejectionReason.MAX_CONCURRENT_POSITIONS,
+                reason=RejectReason.MAX_CONCURRENT_POSITIONS,
+                reject_details={"effective_after_insertion": str(effective)},
                 decided_at=decided_at,
                 emergency_state=emergency_state,
                 confidence=sized.confidence,
-                breakdown=sized.breakdown,
+                state_snapshot=state,
+                calculation_breakdown=sized.calculation_breakdown,
+                applied_multipliers=sized.applied_multipliers,
+                multipliers_breakdown=sized.multipliers_breakdown,
             )
 
-        decision = RiskDecision(
-            decision_id=_decision_hash(signal.signal_id, decided_at),
-            signal_id=signal.signal_id,
-            outcome=RiskOutcome.APPROVED,
-            reservation_id=reservation_id,
+        # 9. Build Order DTO (intent)
+        order = Order(
             order_id=reservation_id,
             symbol=signal.symbol,
-            direction=_signal_direction(signal),
-            quantity=sized.quantity,
+            direction=signal.direction,
+            size=sized.quantity,
+            notional=sized.notional,
             entry_price=signal.entry,
             stop_loss=signal.stop_loss,
             take_profit=signal.take_profit,
             risk_amount=sized.risk_amount,
-            confidence=sized.confidence,
-            sizing_breakdown=sized.breakdown,
-            emergency_state=emergency_state,
+            risk_pct_of_equity=(
+                sized.risk_amount / state.equity if state.equity > Decimal("0") else Decimal("0")
+            ),
+            signal_id=signal.signal_id,
+            created_at=decided_at,
+        )
+
+        decision = RiskDecision(
+            decision_id=_decision_hash(signal.signal_id, decided_at),
+            signal_id=signal.signal_id,
             decided_at=decided_at,
+            outcome="APPROVED",
+            order=order,
+            reservation_id=reservation_id,
+            account_state_snapshot=state,
+            calculation_breakdown=sized.calculation_breakdown,
+            applied_multipliers=sized.applied_multipliers,
+            multipliers_breakdown=sized.multipliers_breakdown,
+            confidence=sized.confidence,
+            emergency_state=emergency_state,
         )
         log.info(
             "risk_decision_approved",
@@ -468,6 +535,7 @@ class RiskManager:
             quantity=str(sized.quantity),
             risk_amount=str(sized.risk_amount),
             confidence=sized.confidence.value,
+            applied_multipliers=sized.applied_multipliers,
         )
         return decision
 
@@ -556,26 +624,29 @@ class RiskManager:
         self,
         *,
         signal: TradingSignal,
-        reason: RejectionReason,
+        reason: RejectReason,
+        reject_details: dict[str, Any],
         decided_at: datetime,
         emergency_state: EmergencyState,
         confidence: Confidence,
-        breakdown: dict[str, Decimal] | None = None,
+        state_snapshot: AccountState | None = None,
+        calculation_breakdown: CalculationBreakdown | None = None,
+        applied_multipliers: list[str] | None = None,
+        multipliers_breakdown: dict[str, Decimal] | None = None,
     ) -> RiskDecision:
         return RiskDecision(
             decision_id=_decision_hash(signal.signal_id, decided_at),
             signal_id=signal.signal_id,
-            outcome=RiskOutcome.REJECTED,
-            reason=reason,
-            symbol=signal.symbol,
-            direction=_signal_direction(signal),
-            entry_price=signal.entry,
-            stop_loss=signal.stop_loss,
-            take_profit=signal.take_profit,
-            confidence=confidence,
-            sizing_breakdown=breakdown or {},
-            emergency_state=emergency_state,
             decided_at=decided_at,
+            outcome="REJECTED",
+            reject_reason=reason,
+            reject_details=dict(reject_details),
+            account_state_snapshot=state_snapshot,
+            calculation_breakdown=calculation_breakdown,
+            applied_multipliers=applied_multipliers or [],
+            multipliers_breakdown=multipliers_breakdown or {},
+            confidence=confidence,
+            emergency_state=emergency_state,
         )
 
     def _build_order_id(self, signal_id: str, decided_at: datetime) -> str:
@@ -595,5 +666,5 @@ class RiskManager:
         return (
             f"RiskManager(open={self._state.open_position_count()} "
             f"pending={self._state.pending_reservation_count()} "
-            f"emergency={self._emergency.current_state.name.value})"
+            f"emergency={self._emergency.current_state.halt_level.value})"
         )
