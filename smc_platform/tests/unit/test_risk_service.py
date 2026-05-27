@@ -50,6 +50,7 @@ from smc_platform.services.risk_service import (
     ReconciliationError,
     RejectReason,
     ReservationRecord,
+    ReservationState,
     ReservationStateError,
     RiskConfig,
     RiskDecision,
@@ -2827,6 +2828,58 @@ def _make_ep_controlled(
 # ════════════════════════════════════════════════════════════════════════════
 
 
+class _RaceWindowTracker(RiskStateTracker):
+    """RiskStateTracker subclass that simulates a race-window in the post-insert snapshot.
+
+    The first call to ``snapshot()`` returns the real state (pre-insert view).
+    All subsequent calls inject ``extra_reservations`` phantom entries to simulate
+    concurrent inserts that raced past the pre-insert limits check.  This makes
+    ``manager.py`` L484 fire deterministically without requiring real async I/O.
+    """
+
+    def __init__(
+        self,
+        config: RiskConfig,
+        *,
+        initial_equity: Decimal,
+        clock: Callable[[], datetime],
+        extra_reservations: int,
+    ) -> None:
+        super().__init__(config, initial_equity=initial_equity, clock=clock)
+        self._snapshot_calls = 0
+        self._extra_reservations = extra_reservations
+        self.cancel_calls: list[tuple[str, str]] = []
+
+    async def snapshot(self) -> AccountState:
+        real = await super().snapshot()
+        self._snapshot_calls += 1
+        if self._snapshot_calls != 2 or not self._extra_reservations:
+            return real
+        # Inflate pending_reservations ONLY on the 2nd call (post-insert recheck).
+        # Subsequent calls return real state so cancel_reservation effects are visible.
+        phantom = tuple(
+            ReservationRecord(
+                reservation_id=f"PHANTOM:{i}",
+                signal_id=f"PHANTOM:{i}",
+                symbol="PHANTOMUSDT",
+                direction=SignalDirection.LONG,
+                quantity=Decimal("0.001"),
+                entry_price=Decimal("100"),
+                risk_amount=Decimal("1"),
+                state=ReservationState.PENDING,
+                created_at=real.snapshot_at,
+            )
+            for i in range(self._extra_reservations)
+        )
+        return real.model_copy(
+            update={"pending_reservations": (*real.pending_reservations, *phantom)}
+        )
+
+    async def cancel_reservation(self, reservation_id: str, reason: str) -> None:
+        self.cancel_calls.append((reservation_id, reason))
+        await super().cancel_reservation(reservation_id, reason)
+
+
 class TestGapConcurrencyInvariant:
     """Q-C1: post-insertion recheck defeats race window.
 
@@ -2910,6 +2963,167 @@ class TestGapConcurrencyInvariant:
             assert len(approved) <= max_concurrent
             # With no other binding constraints, exactly min(N, K) are approved
             assert len(approved) == min(n_signals, max_concurrent)
+        finally:
+            await mgr.shutdown()
+
+    async def test_post_insert_recheck_cancels_oversized_reservation(self) -> None:
+        """L484-485: post-insert snapshot shows effective > max_concurrent → cancel + reject.
+
+        Uses _RaceWindowTracker to make the post-insert snapshot return a state
+        with (real_reservations + 2 phantoms), simulating two concurrent tasks
+        that both slipped past the pre-insert limits check.
+
+        Derivation with max_concurrent=2, extra_reservations=2:
+          - pre-insert snapshot: effective=0 → limits pass (0 < 2)
+          - insert real reservation → real state has 1 pending
+          - post-insert snapshot: 1 real + 2 phantom = 3 → effective=3 > 2
+          - L484 fires: cancel_reservation("post_recheck_concurrency") + REJECTED
+        """
+        cfg = RiskConfig(
+            max_concurrent_positions=2,
+            max_position_per_symbol_pct=Decimal("0.50"),
+            max_portfolio_risk_pct=Decimal("0.20"),
+            max_daily_new_positions=200,
+        )
+        broker = MockBrokerProvider()
+        data = MockMarketDataProvider()
+        broker.set_heartbeat(_NOW)
+        data.set_heartbeat(_NOW)
+
+        tracker = _RaceWindowTracker(
+            cfg,
+            initial_equity=Decimal("100000"),
+            clock=lambda: _NOW,
+            extra_reservations=2,  # post-insert snapshot shows +2 phantom reservations
+        )
+        sizer = PositionSizer(cfg)
+        limits = RiskLimits(cfg)
+        triggers = EmergencyTriggers(cfg)
+        emergency = EmergencyProtection(
+            config=cfg,
+            triggers=triggers,
+            broker=broker,
+            market_data=data,
+            state_getter=lambda: RiskManager._unsafe_state_snapshot(tracker),
+            state_writer=tracker.set_emergency_state,
+            clock=lambda: _NOW,
+        )
+        mgr = RiskManager(
+            config=cfg,
+            state_tracker=tracker,
+            sizer=sizer,
+            limits=limits,
+            emergency=emergency,
+            broker=broker,
+            market_data=data,
+            persistence=None,
+            clock=lambda: _NOW,
+        )
+        await mgr.start()
+        try:
+            result = await mgr.evaluate(_signal())
+
+            # Core: rejected due to post-insert recheck
+            assert result.outcome == "REJECTED"
+            assert result.reject_reason == RejectReason.MAX_CONCURRENT_POSITIONS
+
+            # reject_details must carry effective count (L489)
+            assert "effective_after_insertion" in result.reject_details
+            assert (
+                int(result.reject_details["effective_after_insertion"])
+                > cfg.max_concurrent_positions
+            )
+
+            # cancel_reservation was called with the expected reason (L485)
+            assert len(tracker.cancel_calls) == 1
+            _rid, reason = tracker.cancel_calls[0]
+            assert reason == "post_recheck_concurrency"
+
+            # Real state must have 0 pending reservations (reservation was cancelled)
+            final_state = await tracker.snapshot()
+            assert len(final_state.pending_reservations) == 0
+        finally:
+            await mgr.shutdown()
+
+    async def test_adversarial_burst_evaluate_no_overshoot(self) -> None:
+        """50 concurrent evaluate() with max_concurrent=5 → exactly 5 APPROVED, 0 overshoot.
+
+        Uses real RiskStateTracker (not mocked).  With asyncio mock providers all
+        tasks execute sequentially, so the pre-insert limits check provides the
+        binding constraint for tasks 6-50.  Tasks 1-5 pass pre-insert and the
+        post-insert recheck (effective 1-5, none > 5).
+
+        Verifies:
+        - approved_count == 5 (strict — not <=5)
+        - rejected_concurrent + approved_count == 50 (all decisions accounted for)
+        - Final pending_reservations count == 5
+        """
+        cfg = RiskConfig(
+            max_concurrent_positions=5,
+            max_position_per_symbol_pct=Decimal("0.50"),
+            max_portfolio_risk_pct=Decimal("0.20"),
+            max_daily_new_positions=200,
+        )
+        mgr, _, _ = await _build_manager(config=cfg)
+        await mgr.start()
+        try:
+            signals = [_signal(signal_id=f"B{i:03d}", symbol=f"BST{i:03d}USDT") for i in range(50)]
+            results = await asyncio.gather(*(mgr.evaluate(s) for s in signals))
+
+            approved_count = sum(1 for r in results if r.outcome == "APPROVED")
+            rejected_concurrent = sum(
+                1
+                for r in results
+                if r.outcome == "REJECTED"
+                and r.reject_reason == RejectReason.MAX_CONCURRENT_POSITIONS
+            )
+
+            assert approved_count == 5  # strict — never more
+            assert rejected_concurrent + approved_count == 50  # all 50 signals decided
+
+            final_state = await mgr.state_tracker.snapshot()
+            assert len(final_state.pending_reservations) == 5
+        finally:
+            await mgr.shutdown()
+
+    @settings(
+        max_examples=50,
+        deadline=None,
+        suppress_health_check=[HealthCheck.function_scoped_fixture],
+    )
+    @given(
+        max_concurrent=st.integers(min_value=1, max_value=10),
+        n_burst=st.integers(min_value=1, max_value=30),
+    )
+    async def test_property_post_insert_recheck_under_concurrency(
+        self, max_concurrent: int, n_burst: int
+    ) -> None:
+        """Property: ∀ N signals, limit K → approved == min(N, K). NEVER > K.
+
+        Covers both the normal path (N ≤ K, all approved) and the saturated path
+        (N > K, exactly K approved, the rest rejected with MAX_CONCURRENT_POSITIONS).
+        max_daily_new_positions is set well above n_burst so it is never the binding
+        constraint.
+        """
+        cfg = RiskConfig(
+            max_concurrent_positions=max_concurrent,
+            max_position_per_symbol_pct=Decimal("0.50"),
+            max_portfolio_risk_pct=Decimal("0.20"),
+            max_daily_new_positions=200,
+        )
+        mgr, _, _ = await _build_manager(config=cfg)
+        await mgr.start()
+        try:
+            signals = [
+                _signal(signal_id=f"Q{i:03d}", symbol=f"QSY{i:03d}USDT") for i in range(n_burst)
+            ]
+            results = await asyncio.gather(*(mgr.evaluate(s) for s in signals))
+            approved = [r for r in results if r.outcome == "APPROVED"]
+
+            # Hard invariant: never exceed limit
+            assert len(approved) <= max_concurrent
+            # With no other binding constraints: exactly min(N, K) approved
+            assert len(approved) == min(n_burst, max_concurrent)
         finally:
             await mgr.shutdown()
 
