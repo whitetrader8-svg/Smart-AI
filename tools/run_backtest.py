@@ -7,6 +7,13 @@ Usage:
         --config configs/default_backtest.toml \
         --output reports/
 
+    # With RiskManager (Variant B):
+    python -m tools.run_backtest \
+        --data data/btc_15m_2024-Q1.json \
+        --config configs/default_backtest.toml \
+        --risk-config configs/risk_manager_production.toml \
+        --output reports/backtest_iter7a_with_risk/
+
 Outputs:
     {output}/text_summary.txt
     {output}/markdown_report.md
@@ -46,6 +53,78 @@ from smc_platform.services.signal_service.smc.config import SMCConfig
 
 def _dec(d: dict, key: str) -> Decimal:
     return Decimal(str(d[key]))
+
+
+# ── RiskConfig factory ────────────────────────────────────────────────────────
+
+
+def _risk_config_from(risk_cfg: dict[str, Any]):  # -> RiskConfig
+    """Build a :class:`RiskConfig` from the risk-manager TOML sections."""
+    from smc_platform.services.risk_service import RiskConfig
+    from smc_platform.shared.domain.enums import Confidence
+
+    r = risk_cfg.get("risk", {})
+    el = risk_cfg.get("exposure_limits", {})
+    ls = risk_cfg.get("loss_streak", {})
+    dd = risk_cfg.get("drawdown", {})
+    cm = risk_cfg.get("confidence_multipliers", {})
+    ct = risk_cfg.get("confidence_thresholds", {})
+    em = risk_cfg.get("emergency", {})
+
+    loss_streak_mults: dict[int, Decimal] = {
+        int(k): Decimal(str(v)) for k, v in ls.get("multipliers", {}).items()
+    }
+    conf_mults: dict[Confidence, Decimal] = {Confidence[k]: Decimal(str(v)) for k, v in cm.items()}
+    conf_thresholds: dict[Confidence, Decimal] = {
+        Confidence[k]: Decimal(str(v)) for k, v in ct.items()
+    }
+
+    return RiskConfig(
+        base_risk_per_trade_pct=Decimal(str(r["base_risk_per_trade_pct"])),
+        max_position_risk_pct=Decimal(str(r["max_position_risk_pct"])),
+        max_position_per_symbol_pct=Decimal(str(r.get("max_position_per_symbol_pct", "0.25"))),
+        max_leverage_clamp=Decimal(str(r.get("max_leverage_clamp", "3.0"))),
+        max_concurrent_positions=el.get("max_concurrent_positions", 5),
+        max_portfolio_risk_pct=Decimal(str(el.get("max_portfolio_risk_pct", "0.03"))),
+        max_daily_new_positions=el.get("max_daily_new_positions", 20),
+        loss_streak_multipliers=loss_streak_mults,
+        loss_streak_halt_threshold=ls.get("halt_threshold", 6),
+        daily_drawdown_limit_pct=Decimal(str(dd.get("daily_dd_halt_pct", "0.03"))),
+        weekly_drawdown_limit_pct=Decimal(str(dd.get("weekly_dd_halt_pct", "0.07"))),
+        monthly_drawdown_limit_pct=Decimal(str(dd.get("monthly_dd_halt_pct", "0.10"))),
+        equity_dd_peak_pct=Decimal(str(dd.get("equity_dd_peak_pct", "0.20"))),
+        # Pass only when the TOML provided the section; otherwise
+        # RiskConfig uses its own default_factory.
+        **({"confidence_multipliers": conf_mults} if conf_mults else {}),
+        **({"confidence_thresholds": conf_thresholds} if conf_thresholds else {}),
+        data_disconnect_threshold_seconds=em.get("data_disconnect_threshold_seconds", 60),
+        broker_disconnect_threshold_seconds=em.get("broker_disconnect_threshold_seconds", 60),
+        atr_spike_threshold=Decimal(str(em.get("atr_spike_multiplier", "3.0"))),
+        balance_safety_threshold=Decimal(str(em.get("balance_safety_threshold", "100.0"))),
+        daily_dd_auto_reset_seconds=em.get("daily_dd_auto_reset_seconds", 86400),
+        loss_streak_auto_reset_seconds=em.get("loss_streak_auto_reset_seconds", 86400),
+        pause_auto_reset_seconds=em.get("pause_auto_reset_seconds", 3600),
+    )
+
+
+def _build_risk_manager(risk_cfg: dict[str, Any], initial_equity: Decimal):  # -> RiskManager
+    """Instantiate a fully-wired RiskManager backed by in-memory stubs."""
+    from smc_platform.services.risk_service import RiskManager
+    from smc_platform.tests.mocks.mock_broker import MockBrokerProvider
+    from smc_platform.tests.mocks.mock_market_data import MockMarketDataProvider
+
+    risk_config = _risk_config_from(risk_cfg)
+    broker = MockBrokerProvider()
+    market_data = MockMarketDataProvider()
+    return RiskManager.build(
+        config=risk_config,
+        broker=broker,
+        market_data=market_data,
+        initial_equity=initial_equity,
+    )
+
+
+# ── Backtest config parsers ───────────────────────────────────────────────────
 
 
 def _backtest_config_from(cfg: dict[str, Any]) -> BacktestConfig:
@@ -139,14 +218,31 @@ async def _run(args: argparse.Namespace) -> int:
     symbol = candles[0].symbol
     timeframe = candles[0].timeframe
 
+    # Optional RiskManager (Variant B)
+    risk_manager = None
+    if args.risk_config:
+        risk_cfg_path = Path(args.risk_config)
+        if not risk_cfg_path.exists():
+            print(f"ERROR: risk config not found: {risk_cfg_path}", file=sys.stderr)
+            return 2
+        initial_capital = Decimal(str(cfg["backtest"]["initial_capital"]))
+        risk_cfg = tomllib.loads(risk_cfg_path.read_text())
+        risk_manager = _build_risk_manager(risk_cfg, initial_capital)
+        print(f"RiskManager enabled — config: {risk_cfg_path}")
+
     engine = NaiveBacktestEngine(
         config=_backtest_config_from(cfg),
         smc_config=_smc_config_from(cfg),
         signal_config=_signal_config_from(cfg),
         memory_config=_memory_config_from(cfg),
+        risk_manager=risk_manager,
     )
     print(f"Running backtest: {symbol} {timeframe} bars={len(candles):,} ...")
-    result = await engine.run(symbol, timeframe, candles)
+    try:
+        result = await engine.run(symbol, timeframe, candles)
+    finally:
+        if risk_manager is not None:
+            await risk_manager.shutdown()
 
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -164,6 +260,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", required=False, help="Path to candle JSON")
     parser.add_argument("--config", required=True, help="TOML config")
+    parser.add_argument(
+        "--risk-config",
+        default=None,
+        dest="risk_config",
+        help="Optional risk-manager TOML (enables Variant B — RiskManager sizing)",
+    )
     parser.add_argument("--output", required=True, help="Output directory")
     parser.add_argument(
         "--synthetic-fallback",

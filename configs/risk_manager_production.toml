@@ -1,0 +1,74 @@
+# Risk Manager — production-tuned config for Iter 7a backtest comparison
+#
+# Empirical basis: Iter 6.6 results — BTCUSDT 15m Q1 2024
+#   Baseline: 159 trades, win rate 41.51%, max DD 40.39%, Sharpe -0.026
+#
+# All percentage values stored as decimal fractions (0.005 = 0.5%).
+# Loaded by tools/run_backtest.py --risk-config via _risk_config_from().
+
+# ── Sizing ─────────────────────────────────────────────────────────────────────
+
+[risk]
+# 0.5% of equity at risk per trade (MEDIUM confidence before multipliers).
+# Baseline used fixed 1.0 BTC ≈ $45k notional; this caps risk at $50 per trade
+# on $10k equity, giving typical sizes of 0.05–0.15 BTC.
+base_risk_per_trade_pct    = "0.005"   # 0.5%
+# Hard cap = base * max_conf_mult = 0.5% * 1.5 = 0.75%.  Must be >= that.
+max_position_risk_pct      = "0.0075"  # 0.75%
+# RiskConfig.max_position_per_symbol_pct has field constraint le=1.00 (notional/equity).
+# Any leveraged position exceeds 1.0 → we set both caps consistently at 1.0:
+# sizer clamps ideal size to equity/entry_price; symbol check then passes.
+max_position_per_symbol_pct = "1.0"  # 100% of equity (field maximum, unleveraged cap)
+max_leverage_clamp         = "1.0"   # 1× binding constraint — no margin for $10k BTC account
+
+# ── Exposure limits ────────────────────────────────────────────────────────────
+
+[exposure_limits]
+max_concurrent_positions = 5         # backtest is sequential so rarely hit
+max_portfolio_risk_pct   = "0.03"   # 3% aggregate pending+open risk
+max_daily_new_positions  = 20        # generous cap; Q1 2024 saw ~2/day avg
+
+# ── Loss-streak throttling ─────────────────────────────────────────────────────
+# Baseline had 6 max consecutive losses; halt at that threshold, scale down from 2.
+
+[loss_streak]
+halt_threshold = 6   # equals max_ladder_streak + 1 (halt when streak = 6)
+
+[loss_streak.multipliers]
+"2" = "0.75"   # 2 losses → 75% of base risk
+"3" = "0.50"   # 3 losses → 50%
+"4" = "0.30"   # 4 losses → 30%
+"5" = "0.15"   # 5 losses → 15%  (HALT at 6, so 5 is the floor)
+
+# ── Drawdown protection ────────────────────────────────────────────────────────
+# Daily/weekly/monthly gates + peak-relative EMERGENCY_STOP.
+# Baseline hit 40% DD — set gates well below that to intercept early.
+
+[drawdown]
+daily_dd_halt_pct   = "0.03"   # 3% daily
+weekly_dd_halt_pct  = "0.07"   # 7% weekly
+monthly_dd_halt_pct = "0.10"   # 10% monthly
+equity_dd_peak_pct  = "0.20"   # 20% from HWM → EMERGENCY_STOP (manual reset)
+
+# ── Confidence-score mapping ───────────────────────────────────────────────────
+
+[confidence_multipliers]
+LOW    = "0.5"
+MEDIUM = "1.0"
+HIGH   = "1.5"
+
+[confidence_thresholds]
+LOW    = "0.0"    # floor — everything below MEDIUM is LOW
+MEDIUM = "0.60"
+HIGH   = "0.75"
+
+# ── Emergency protection ───────────────────────────────────────────────────────
+
+[emergency]
+data_disconnect_threshold_seconds   = 60
+broker_disconnect_threshold_seconds = 60
+atr_spike_multiplier                = "3.0"
+balance_safety_threshold            = "100.0"  # USDT floor for EMERGENCY_STOP
+daily_dd_auto_reset_seconds         = 86400    # 24 h
+loss_streak_auto_reset_seconds      = 86400    # 24 h
+pause_auto_reset_seconds            = 3600     # 1 h
