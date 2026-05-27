@@ -2779,3 +2779,837 @@ class TestRecovery:
         assert snap is not None
         assert snap.bootstrap_mode_on_load == BootstrapMode.MIGRATION
         assert snap.peak_equity == Decimal("120000")
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Group 12: Gap-coverage tests (Tier-1 & Tier-2 critical gaps)
+#
+# Tier 1 — CRITICAL: GAP #3, #4, #5, #6, #7
+# Tier 2 — IMPORTANT: GAP #1, #2, #8, #9
+# ════════════════════════════════════════════════════════════════════════════
+
+# ── Shared helper for EmergencyProtection tests ──────────────────────────────
+
+
+def _make_ep_controlled(
+    config: RiskConfig,
+    state_holder: list[AccountState],
+    clock_holder: list[datetime],
+) -> tuple[EmergencyProtection, MockBrokerProvider, MockMarketDataProvider]:
+    """Build EmergencyProtection with mutable state/clock for deterministic tests.
+
+    Callers advance time by writing to ``clock_holder[0]`` and keep heartbeats
+    fresh by calling ``broker.set_heartbeat(clock_holder[0])`` before each tick.
+    """
+    broker = MockBrokerProvider()
+    data = MockMarketDataProvider()
+    broker.set_heartbeat(clock_holder[0])
+    data.set_heartbeat(clock_holder[0])
+
+    async def _writer(s: EmergencyState) -> None:  # noqa: RUF100
+        pass
+
+    ep = EmergencyProtection(
+        config=config,
+        triggers=EmergencyTriggers(config),
+        broker=broker,
+        market_data=data,
+        state_getter=lambda: state_holder[0],
+        state_writer=_writer,
+        clock=lambda: clock_holder[0],
+    )
+    return ep, broker, data
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# GAP #4 — Q-C1 concurrency invariant
+# manager.py L484-497
+# ════════════════════════════════════════════════════════════════════════════
+
+
+class TestGapConcurrencyInvariant:
+    """Q-C1: post-insertion recheck defeats race window.
+
+    The adversarial 100-signal test (max_concurrent=5 → exactly 5 APPROVED)
+    already lives in TestAdversarial.  These tests verify the invariant at
+    smaller scale and via a hypothesis property.
+    """
+
+    async def test_concurrent_evaluate_respects_max_concurrent_positions(self) -> None:
+        """Q-C1: 5 parallel evaluate() with max_concurrent=2 → exactly 2 APPROVED.
+
+        Verifies:
+        - approved count == max_concurrent_positions
+        - rejected signals carry MAX_CONCURRENT_POSITIONS reason
+        - state snapshot reflects exactly max_concurrent PENDING reservations
+        """
+        cfg = RiskConfig(
+            max_concurrent_positions=2,
+            max_position_per_symbol_pct=Decimal("0.50"),
+            max_portfolio_risk_pct=Decimal("0.20"),
+            max_daily_new_positions=200,
+        )
+        mgr, _, _ = await _build_manager(config=cfg)
+        await mgr.start()
+        try:
+            signals = [_signal(signal_id=f"S{i}", symbol=f"SYM{i:03d}USDT") for i in range(5)]
+            results = await asyncio.gather(*(mgr.evaluate(s) for s in signals))
+
+            approved = [r for r in results if r.outcome == "APPROVED"]
+            rejected_concurrent = [
+                r
+                for r in results
+                if r.outcome == "REJECTED"
+                and r.reject_reason == RejectReason.MAX_CONCURRENT_POSITIONS
+            ]
+
+            # Exactly max_concurrent approved
+            assert len(approved) == 2
+            # Remaining 3 rejected with MAX_CONCURRENT_POSITIONS
+            assert len(approved) + len(rejected_concurrent) == 5
+
+            # State invariant: only max_concurrent pending reservations remain
+            state = await mgr.state_tracker.snapshot()
+            assert len(state.pending_reservations) == 2
+        finally:
+            await mgr.shutdown()
+
+    @settings(
+        max_examples=20,
+        deadline=None,
+        suppress_health_check=[HealthCheck.function_scoped_fixture],
+    )
+    @given(
+        n_signals=st.integers(min_value=1, max_value=6),
+        max_concurrent=st.integers(min_value=1, max_value=4),
+    )
+    async def test_property_concurrency_never_exceeds_limit(
+        self, n_signals: int, max_concurrent: int
+    ) -> None:
+        """Property: for any N signals and limit K, approved ≤ K (invariant).
+
+        Uses high portfolio/symbol budgets so max_concurrent is the only binding
+        constraint.  Asyncio tasks execute sequentially for mock providers
+        (no real I/O), so approved == min(N, K) exactly.
+        """
+        cfg = RiskConfig(
+            max_concurrent_positions=max_concurrent,
+            max_position_per_symbol_pct=Decimal("0.50"),
+            max_portfolio_risk_pct=Decimal("0.20"),
+            max_daily_new_positions=200,
+        )
+        mgr, _, _ = await _build_manager(config=cfg)
+        await mgr.start()
+        try:
+            signals = [
+                _signal(signal_id=f"P{i}", symbol=f"PSY{i:03d}USDT") for i in range(n_signals)
+            ]
+            results = await asyncio.gather(*(mgr.evaluate(s) for s in signals))
+            approved = [r for r in results if r.outcome == "APPROVED"]
+            # Core invariant: never exceed the limit
+            assert len(approved) <= max_concurrent
+            # With no other binding constraints, exactly min(N, K) are approved
+            assert len(approved) == min(n_signals, max_concurrent)
+        finally:
+            await mgr.shutdown()
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# GAP #3 — Q4 loss-streak halt at manager level
+# manager.py L393-402
+# ════════════════════════════════════════════════════════════════════════════
+
+
+class TestGapLossStreakHalt:
+    """Manager-level loss-streak enforcement with reject_details and boundary checks.
+
+    The basic "streak ≥ threshold → REJECTED" case exists in
+    TestRiskManagerEvaluate.test_excessive_loss_streak_rejected.  These tests
+    add: details contents, threshold-minus-one boundary, and win-resets-streak.
+    """
+
+    async def test_loss_streak_halt_reject_details_populated(self) -> None:
+        """Q4: reject_details["consecutive_losses"] contains the streak value.
+
+        Uses threshold=6 (default) so validator: threshold(6) > max_ladder_key(5) ✓.
+        """
+        threshold = 6  # default; max multiplier ladder key = 5 < 6
+        cfg = RiskConfig(
+            loss_streak_halt_threshold=threshold,
+            max_position_per_symbol_pct=Decimal("0.50"),
+            max_portfolio_risk_pct=Decimal("0.20"),
+        )
+        mgr, _, _ = await _build_manager(config=cfg)
+        await mgr.start()
+        try:
+            for _ in range(threshold):
+                await mgr.record_position_closed(
+                    ClosedTradeRecord(
+                        position_id="P",
+                        symbol=_SYM,
+                        closed_at=_NOW,
+                        realized_pnl=Decimal("-100"),
+                    )
+                )
+
+            state = await mgr.state_tracker.snapshot()
+            assert state.consecutive_losses == threshold
+
+            decision = await mgr.evaluate(_signal())
+            assert decision.outcome == "REJECTED"
+            # Manager or emergency layer both use the same data; either reason is valid.
+            # Emergency fires CONSECUTIVE_LOSS_LIMIT first (step 2 > step 3), so
+            # typically EMERGENCY_STOP_NEW_ORDERS; but either is spec-compliant.
+            assert decision.reject_reason in (
+                RejectReason.EXCESSIVE_LOSS_STREAK,
+                RejectReason.EMERGENCY_STOP_NEW_ORDERS,
+            )
+            # reject_details must contain the streak count regardless of which layer fired
+            assert "consecutive_losses" in decision.reject_details
+            assert decision.reject_details["consecutive_losses"] == str(threshold)
+        finally:
+            await mgr.shutdown()
+
+    async def test_loss_streak_halt_at_threshold_minus_one_still_evaluates(self) -> None:
+        """Boundary: streak = threshold-1 → evaluation proceeds and APPROVED.
+
+        Uses threshold=6 (default).  At streak=5 the ladder multiplier=0.15
+        (still non-zero) so sizing succeeds and the signal is approved.
+        """
+        threshold = 6  # default
+        cfg = RiskConfig(
+            loss_streak_halt_threshold=threshold,
+            max_position_per_symbol_pct=Decimal("0.50"),
+            max_portfolio_risk_pct=Decimal("0.20"),
+        )
+        mgr, _, _ = await _build_manager(config=cfg)
+        await mgr.start()
+        try:
+            for _ in range(threshold - 1):  # one short of the halt
+                await mgr.record_position_closed(
+                    ClosedTradeRecord(
+                        position_id="P",
+                        symbol=_SYM,
+                        closed_at=_NOW,
+                        realized_pnl=Decimal("-100"),
+                    )
+                )
+
+            assert mgr.state_tracker.consecutive_losses == threshold - 1
+
+            decision = await mgr.evaluate(_signal())
+            # At threshold-1, neither manager L393-402 nor emergency blocks on streak.
+            # (Emergency trigger CONSECUTIVE_LOSS_LIMIT requires streak >= threshold=6.)
+            assert decision.outcome == "APPROVED"
+        finally:
+            await mgr.shutdown()
+
+    async def test_loss_streak_reset_on_winning_trade(self) -> None:
+        """After a win resets the streak counter, EXCESSIVE_LOSS_STREAK is no longer cause.
+
+        Uses threshold=3 with a minimal ladder {2: 0.5} so validator passes:
+        threshold(3) > max_ladder_key(2) ✓.
+        """
+        threshold = 3
+        cfg = RiskConfig(
+            loss_streak_halt_threshold=threshold,
+            loss_streak_multipliers={2: Decimal("0.5")},
+            max_position_per_symbol_pct=Decimal("0.50"),
+            max_portfolio_risk_pct=Decimal("0.20"),
+        )
+        mgr, _, _ = await _build_manager(config=cfg)
+        await mgr.start()
+        try:
+            # Reach halt threshold — triggers emergency SNO and sizer streak=0 halt
+            for _ in range(threshold):
+                await mgr.record_position_closed(
+                    ClosedTradeRecord(
+                        position_id="P",
+                        symbol=_SYM,
+                        closed_at=_NOW,
+                        realized_pnl=Decimal("-100"),
+                    )
+                )
+            assert mgr.state_tracker.consecutive_losses == threshold
+
+            # One winning trade resets the streak counter
+            await mgr.record_position_closed(
+                ClosedTradeRecord(
+                    position_id="WIN",
+                    symbol=_SYM,
+                    closed_at=_NOW,
+                    realized_pnl=Decimal("500"),
+                )
+            )
+            assert mgr.state_tracker.consecutive_losses == 0
+
+            decision = await mgr.evaluate(_signal())
+            # Streak counter is zero — the rejection cause is NOT the streak.
+            # Emergency SNO may still be active (timer not yet elapsed), so
+            # EMERGENCY_STOP_NEW_ORDERS is acceptable; EXCESSIVE_LOSS_STREAK is not.
+            assert decision.reject_reason != RejectReason.EXCESSIVE_LOSS_STREAK
+        finally:
+            await mgr.shutdown()
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# GAP #5 — negative equity invariant
+# state_tracker.py L375-380
+# ════════════════════════════════════════════════════════════════════════════
+
+
+class TestGapNegativeEquityInvariant:
+    """Domain invariant: equity >= 0 and balance >= 0 in update_equity()."""
+
+    async def test_update_equity_rejects_negative_equity(self) -> None:
+        """update_equity(-1, 100) → InvariantViolationError."""
+        tracker = RiskStateTracker(RiskConfig(), initial_equity=Decimal("100000"))
+        with pytest.raises(InvariantViolationError) as exc_info:
+            await tracker.update_equity(equity=Decimal("-1"), balance=Decimal("100"))
+        assert exc_info.value.invariant == "equity_balance_non_negative"
+        assert exc_info.value.observed["equity"] == Decimal("-1")
+
+    async def test_update_equity_rejects_negative_balance(self) -> None:
+        """update_equity(100, -1) → InvariantViolationError."""
+        tracker = RiskStateTracker(RiskConfig(), initial_equity=Decimal("100000"))
+        with pytest.raises(InvariantViolationError) as exc_info:
+            await tracker.update_equity(equity=Decimal("100"), balance=Decimal("-1"))
+        assert exc_info.value.invariant == "equity_balance_non_negative"
+        assert exc_info.value.observed["balance"] == Decimal("-1")
+
+    async def test_update_equity_zero_is_allowed(self) -> None:
+        """Boundary: equity=0 is valid (margin-called but not negative debt)."""
+        tracker = RiskStateTracker(RiskConfig(), initial_equity=Decimal("100000"))
+        # Must not raise
+        await tracker.update_equity(equity=Decimal("0"), balance=Decimal("0"))
+        state = await tracker.snapshot()
+        assert state.equity == Decimal("0")
+        assert state.balance == Decimal("0")
+
+    async def test_update_equity_negative_does_not_corrupt_state(self) -> None:
+        """Critical: state is atomically unchanged after a rejected update."""
+        tracker = RiskStateTracker(RiskConfig(), initial_equity=Decimal("100000"))
+        await tracker.update_equity(Decimal("50000"), Decimal("50000"))
+
+        before = await tracker.snapshot()
+
+        with pytest.raises(InvariantViolationError):
+            await tracker.update_equity(equity=Decimal("-100"), balance=Decimal("50000"))
+
+        after = await tracker.snapshot()
+        assert after.equity == before.equity
+        assert after.balance == before.balance
+        assert after.peak_equity == before.peak_equity
+
+    @settings(
+        max_examples=50,
+        deadline=None,
+        suppress_health_check=[HealthCheck.function_scoped_fixture],
+    )
+    @given(
+        equity=st.decimals(
+            min_value=Decimal("-1000000"),
+            max_value=Decimal("-1"),
+            allow_nan=False,
+            allow_infinity=False,
+        )
+    )
+    async def test_property_negative_equity_always_raises(self, equity: Decimal) -> None:
+        """Property: any negative equity value → InvariantViolationError."""
+        tracker = RiskStateTracker(RiskConfig(), initial_equity=Decimal("100000"))
+        with pytest.raises(InvariantViolationError):
+            await tracker.update_equity(equity=equity, balance=Decimal("100"))
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# GAP #6 — same-severity trigger merge
+# protection.py L323-333
+# ════════════════════════════════════════════════════════════════════════════
+
+
+class TestGapSameSeverityMerge:
+    """Same-severity merge preserves full triggered_by audit trail.
+
+    Without the merge, a second trigger at the same level would be silently
+    ignored.  If the first trigger then clears, auto-reset fires prematurely
+    even though the second trigger is still active — a false-approve scenario.
+    """
+
+    async def test_same_severity_trigger_merge_preserves_audit_trail(self) -> None:
+        """SNO via DAILY_DD, then CONSECUTIVE_LOSS fires at same severity.
+
+        Both must appear in triggered_by after the second tick.
+        """
+        cfg = RiskConfig(
+            daily_drawdown_limit_pct=Decimal("0.03"),
+            loss_streak_halt_threshold=6,
+            # Max allowed (3600) — heartbeats are updated before each tick so delta=0
+            broker_disconnect_threshold_seconds=3600,
+            data_disconnect_threshold_seconds=3600,
+        )
+        t0 = _NOW
+        clock_holder: list[datetime] = [t0]
+        # Phase 1 state: daily DD fires, consecutive losses below threshold
+        state_holder: list[AccountState] = [
+            _make_state(equity=Decimal("95000"), daily_pnl=Decimal("-5000"), consecutive_losses=0)
+        ]
+        ep, broker, data = _make_ep_controlled(cfg, state_holder, clock_holder)
+
+        # Phase 1: DAILY_DD fires → STOP_NEW_ORDERS
+        broker.set_heartbeat(t0)
+        data.set_heartbeat(t0)
+        await ep.tick(t0)
+
+        assert ep.current_state.halt_level == EmergencyStateName.STOP_NEW_ORDERS
+        assert EmergencyTrigger.DAILY_DRAWDOWN_BREACHED in ep.current_state.triggered_by
+        assert EmergencyTrigger.CONSECUTIVE_LOSS_LIMIT not in ep.current_state.triggered_by
+
+        # Phase 2: CONSECUTIVE_LOSS also fires at the same SNO severity
+        t1 = t0 + timedelta(minutes=5)
+        clock_holder[0] = t1
+        broker.set_heartbeat(t1)
+        data.set_heartbeat(t1)
+        state_holder[0] = _make_state(
+            equity=Decimal("95000"),
+            daily_pnl=Decimal("-5000"),
+            consecutive_losses=6,  # now at halt threshold
+        )
+        await ep.tick(t1)
+
+        state2 = ep.current_state
+        # State stays at SNO (same severity — no escalation)
+        assert state2.halt_level == EmergencyStateName.STOP_NEW_ORDERS
+        # Both triggers must be in triggered_by (merge happened)
+        assert EmergencyTrigger.DAILY_DRAWDOWN_BREACHED in state2.triggered_by
+        assert EmergencyTrigger.CONSECUTIVE_LOSS_LIMIT in state2.triggered_by
+
+    async def test_premature_auto_reset_prevented_by_merge(self) -> None:
+        """Clearing the first trigger while the second is active must NOT auto-reset.
+
+        Scenario:
+        1. DAILY_DD fires → SNO, triggered_by = (DAILY_DD,)
+        2. CONSECUTIVE_LOSS also fires → merge → triggered_by = (DAILY_DD, CONSEC)
+        3. Next day: DAILY_DD clears, CONSECUTIVE_LOSS still active
+        4. tick() must NOT auto-reset because CONSEC is still in triggered_by AND firing
+        """
+        cfg = RiskConfig(
+            daily_drawdown_limit_pct=Decimal("0.03"),
+            loss_streak_halt_threshold=6,
+            daily_dd_auto_reset_seconds=86400,  # 24 h
+            broker_disconnect_threshold_seconds=3600,
+            data_disconnect_threshold_seconds=3600,
+        )
+        t0 = _NOW
+        clock_holder: list[datetime] = [t0]
+        state_holder: list[AccountState] = [
+            _make_state(equity=Decimal("95000"), daily_pnl=Decimal("-5000"), consecutive_losses=0)
+        ]
+        ep, broker, data = _make_ep_controlled(cfg, state_holder, clock_holder)
+
+        # Phase 1: DAILY_DD → SNO
+        broker.set_heartbeat(t0)
+        data.set_heartbeat(t0)
+        await ep.tick(t0)
+        assert ep.current_state.halt_level == EmergencyStateName.STOP_NEW_ORDERS
+
+        # Phase 2: CONSECUTIVE_LOSS joins — merge
+        t1 = t0 + timedelta(minutes=5)
+        clock_holder[0] = t1
+        broker.set_heartbeat(t1)
+        data.set_heartbeat(t1)
+        state_holder[0] = _make_state(
+            equity=Decimal("95000"), daily_pnl=Decimal("-5000"), consecutive_losses=6
+        )
+        await ep.tick(t1)
+        assert EmergencyTrigger.DAILY_DRAWDOWN_BREACHED in ep.current_state.triggered_by
+        assert EmergencyTrigger.CONSECUTIVE_LOSS_LIMIT in ep.current_state.triggered_by
+
+        # Phase 3: next day — DAILY_DD cleared (pnl reset), but CONSECUTIVE_LOSS still active
+        # Timer has elapsed (24h+), yet CONSECUTIVE_LOSS prevents auto-reset
+        t3 = t0 + timedelta(seconds=86401)
+        clock_holder[0] = t3
+        broker.set_heartbeat(t3)
+        data.set_heartbeat(t3)
+        state_holder[0] = _make_state(
+            equity=Decimal("95000"),
+            daily_pnl=Decimal("0"),  # daily DD cleared
+            consecutive_losses=6,  # streak still at threshold
+        )
+        await ep.tick(t3)
+
+        # Must NOT have auto-reset: CONSECUTIVE_LOSS is still active in triggered_by
+        assert ep.current_state.halt_level == EmergencyStateName.STOP_NEW_ORDERS
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# GAP #7 — PAUSE held when neither reset condition is met
+# protection.py L364-365
+# ════════════════════════════════════════════════════════════════════════════
+
+
+class TestGapPauseHoldCondition:
+    """R7 invariant: PAUSE auto-resets ONLY when atr_cleared OR timer_elapsed.
+
+    If neither condition is met the state must be held.
+    """
+
+    async def test_pause_held_when_atr_above_clear_and_timer_not_elapsed(self) -> None:
+        """Neither ATR cleared nor timer elapsed → PAUSE held."""
+        cfg = RiskConfig(
+            atr_spike_threshold=Decimal("3.0"),
+            pause_atr_clear_ratio=Decimal("1.5"),
+            pause_auto_reset_seconds=3600,  # 1 h
+            broker_disconnect_threshold_seconds=3600,
+            data_disconnect_threshold_seconds=3600,
+        )
+        t0 = _NOW
+        clock_holder: list[datetime] = [t0]
+        state_holder: list[AccountState] = [_make_state()]
+        ep, broker, data = _make_ep_controlled(cfg, state_holder, clock_holder)
+
+        # Phase 1: ATR spike → PAUSE
+        broker.set_heartbeat(t0)
+        data.set_heartbeat(t0)
+        await ep.tick(t0, atr_ratio=Decimal("4.0"))
+        assert ep.current_state.halt_level == EmergencyStateName.PAUSE
+
+        # Phase 2: ATR between clear_ratio (1.5) and spike_threshold (3.0) — not cleared
+        # Time elapsed is 30 min — well before the 1 h timer
+        t1 = t0 + timedelta(minutes=30)
+        clock_holder[0] = t1
+        broker.set_heartbeat(t1)
+        data.set_heartbeat(t1)
+        # atr_ratio=1.8: below spike (3.0) so trigger no longer fires,
+        # but ABOVE clear_ratio (1.5) so not cleared
+        await ep.tick(t1, atr_ratio=Decimal("1.8"))
+
+        # PAUSE must hold — neither reset condition satisfied
+        assert ep.current_state.halt_level == EmergencyStateName.PAUSE
+
+    async def test_pause_clears_when_atr_drops_below_clear_ratio(self) -> None:
+        """Positive case: ATR ≤ pause_atr_clear_ratio → auto-reset to NORMAL."""
+        cfg = RiskConfig(
+            atr_spike_threshold=Decimal("3.0"),
+            pause_atr_clear_ratio=Decimal("1.5"),
+            pause_auto_reset_seconds=3600,
+            broker_disconnect_threshold_seconds=3600,
+            data_disconnect_threshold_seconds=3600,
+        )
+        t0 = _NOW
+        clock_holder: list[datetime] = [t0]
+        state_holder: list[AccountState] = [_make_state()]
+        ep, broker, data = _make_ep_controlled(cfg, state_holder, clock_holder)
+
+        broker.set_heartbeat(t0)
+        data.set_heartbeat(t0)
+        await ep.tick(t0, atr_ratio=Decimal("4.0"))
+        assert ep.current_state.halt_level == EmergencyStateName.PAUSE
+
+        t1 = t0 + timedelta(seconds=10)
+        clock_holder[0] = t1
+        broker.set_heartbeat(t1)
+        data.set_heartbeat(t1)
+        # atr_ratio=1.2 ≤ pause_atr_clear_ratio=1.5 → cleared
+        await ep.tick(t1, atr_ratio=Decimal("1.2"))
+
+        assert ep.current_state.halt_level == EmergencyStateName.NORMAL  # type: ignore[comparison-overlap]
+
+    async def test_pause_clears_when_timer_elapses(self) -> None:
+        """Positive case: timer elapsed (even with ATR still elevated) → NORMAL."""
+        cfg = RiskConfig(
+            atr_spike_threshold=Decimal("3.0"),
+            pause_atr_clear_ratio=Decimal("1.5"),
+            pause_auto_reset_seconds=300,  # 5 min
+            broker_disconnect_threshold_seconds=3600,
+            data_disconnect_threshold_seconds=3600,
+        )
+        t0 = _NOW
+        clock_holder: list[datetime] = [t0]
+        state_holder: list[AccountState] = [_make_state()]
+        ep, broker, data = _make_ep_controlled(cfg, state_holder, clock_holder)
+
+        broker.set_heartbeat(t0)
+        data.set_heartbeat(t0)
+        await ep.tick(t0, atr_ratio=Decimal("4.0"))
+        assert ep.current_state.halt_level == EmergencyStateName.PAUSE
+
+        auto_reset_at = ep.current_state.auto_reset_at
+        assert auto_reset_at is not None
+
+        # Advance clock past auto_reset_at
+        t_elapsed = auto_reset_at + timedelta(seconds=1)
+        clock_holder[0] = t_elapsed
+        broker.set_heartbeat(t_elapsed)
+        data.set_heartbeat(t_elapsed)
+        # atr_ratio=1.8: NOT below clear_ratio, but timer has elapsed
+        await ep.tick(t_elapsed, atr_ratio=Decimal("1.8"))
+
+        assert ep.current_state.halt_level == EmergencyStateName.NORMAL  # type: ignore[comparison-overlap]
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# GAP #8 — STOP_NEW_ORDERS timer auto-reset
+# protection.py L366-371
+# ════════════════════════════════════════════════════════════════════════════
+
+
+class TestGapSNOAutoReset:
+    """R7: SNO auto-resets when timer elapsed AND all triggers cleared."""
+
+    async def test_stop_new_orders_auto_resets_after_timer(self) -> None:
+        """SNO → NORMAL once timer elapsed and DAILY_DD trigger clears."""
+        cfg = RiskConfig(
+            daily_drawdown_limit_pct=Decimal("0.03"),
+            daily_dd_auto_reset_seconds=86400,
+            broker_disconnect_threshold_seconds=3600,
+            data_disconnect_threshold_seconds=3600,
+        )
+        t0 = _NOW
+        clock_holder: list[datetime] = [t0]
+        state_holder: list[AccountState] = [
+            _make_state(equity=Decimal("95000"), daily_pnl=Decimal("-5000"))
+        ]
+        ep, broker, data = _make_ep_controlled(cfg, state_holder, clock_holder)
+
+        # Phase 1: DAILY_DD fires → SNO
+        broker.set_heartbeat(t0)
+        data.set_heartbeat(t0)
+        await ep.tick(t0)
+
+        assert ep.current_state.halt_level == EmergencyStateName.STOP_NEW_ORDERS
+        auto_reset_at = ep.current_state.auto_reset_at
+        assert auto_reset_at is not None
+
+        # Phase 2: advance past timer; next day DD resets so trigger no longer fires
+        t_elapsed = auto_reset_at + timedelta(seconds=1)
+        clock_holder[0] = t_elapsed
+        broker.set_heartbeat(t_elapsed)
+        data.set_heartbeat(t_elapsed)
+        state_holder[0] = _make_state(
+            equity=Decimal("95000"),
+            daily_pnl=Decimal("0"),  # new day — pnl reset, trigger cleared
+        )
+        await ep.tick(t_elapsed)
+
+        assert ep.current_state.halt_level == EmergencyStateName.NORMAL  # type: ignore[comparison-overlap]
+
+    async def test_stop_new_orders_held_when_timer_not_elapsed(self) -> None:
+        """SNO held even when trigger clears if the timer has not yet elapsed."""
+        cfg = RiskConfig(
+            daily_drawdown_limit_pct=Decimal("0.03"),
+            daily_dd_auto_reset_seconds=86400,
+            broker_disconnect_threshold_seconds=3600,
+            data_disconnect_threshold_seconds=3600,
+        )
+        t0 = _NOW
+        clock_holder: list[datetime] = [t0]
+        state_holder: list[AccountState] = [
+            _make_state(equity=Decimal("95000"), daily_pnl=Decimal("-5000"))
+        ]
+        ep, broker, data = _make_ep_controlled(cfg, state_holder, clock_holder)
+
+        broker.set_heartbeat(t0)
+        data.set_heartbeat(t0)
+        await ep.tick(t0)
+        assert ep.current_state.halt_level == EmergencyStateName.STOP_NEW_ORDERS
+
+        auto_reset_at = ep.current_state.auto_reset_at
+        assert auto_reset_at is not None
+
+        # Trigger clears (new day) but timer has NOT elapsed (only 1 h later)
+        t_early = t0 + timedelta(hours=1)
+        clock_holder[0] = t_early
+        broker.set_heartbeat(t_early)
+        data.set_heartbeat(t_early)
+        state_holder[0] = _make_state(equity=Decimal("95000"), daily_pnl=Decimal("0"))
+        await ep.tick(t_early)
+
+        # Timer not elapsed — SNO must hold
+        assert ep.current_state.halt_level == EmergencyStateName.STOP_NEW_ORDERS
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# GAP #9 — daily DD TTL computation
+# protection.py L442-443
+# ════════════════════════════════════════════════════════════════════════════
+
+
+class TestGapAutoResetTTL:
+    """_compute_auto_reset_at uses the correct per-trigger TTL."""
+
+    async def test_compute_auto_reset_uses_daily_dd_seconds_for_daily_trigger(self) -> None:
+        """DAILY_DD trigger → auto_reset_at = now + daily_dd_auto_reset_seconds."""
+        cfg = RiskConfig(
+            daily_drawdown_limit_pct=Decimal("0.03"),
+            daily_dd_auto_reset_seconds=86400,
+            loss_streak_auto_reset_seconds=3600,  # different value — must not be used
+            pause_auto_reset_seconds=600,
+            broker_disconnect_threshold_seconds=3600,
+            data_disconnect_threshold_seconds=3600,
+        )
+        t0 = datetime(2026, 1, 15, 14, 0, 0, tzinfo=UTC)
+        clock_holder: list[datetime] = [t0]
+        state_holder: list[AccountState] = [
+            _make_state(equity=Decimal("95000"), daily_pnl=Decimal("-5000"))
+        ]
+        ep, broker, data = _make_ep_controlled(cfg, state_holder, clock_holder)
+
+        broker.set_heartbeat(t0)
+        data.set_heartbeat(t0)
+        await ep.tick(t0)
+
+        assert ep.current_state.halt_level == EmergencyStateName.STOP_NEW_ORDERS
+        assert ep.current_state.auto_reset_at is not None
+        # Must use daily_dd_auto_reset_seconds (86400), not loss_streak (3600) or pause (600)
+        expected = t0 + timedelta(seconds=86400)
+        assert ep.current_state.auto_reset_at == expected
+
+    async def test_compute_auto_reset_takes_min_when_multiple_triggers_fire(self) -> None:
+        """When DAILY_DD + CONSECUTIVE_LOSS fire together, auto_reset_at = min(TTLs)."""
+        cfg = RiskConfig(
+            daily_drawdown_limit_pct=Decimal("0.03"),
+            daily_dd_auto_reset_seconds=86400,  # 24 h
+            loss_streak_halt_threshold=6,
+            loss_streak_auto_reset_seconds=3600,  # 1 h — shorter, so min() = this
+            broker_disconnect_threshold_seconds=3600,
+            data_disconnect_threshold_seconds=3600,
+        )
+        t0 = datetime(2026, 1, 15, 14, 0, 0, tzinfo=UTC)
+        clock_holder: list[datetime] = [t0]
+        # Both triggers fire simultaneously on first tick
+        state_holder: list[AccountState] = [
+            _make_state(
+                equity=Decimal("95000"),
+                daily_pnl=Decimal("-5000"),
+                consecutive_losses=6,  # at halt threshold
+            )
+        ]
+        ep, broker, data = _make_ep_controlled(cfg, state_holder, clock_holder)
+
+        broker.set_heartbeat(t0)
+        data.set_heartbeat(t0)
+        await ep.tick(t0)
+
+        assert ep.current_state.halt_level == EmergencyStateName.STOP_NEW_ORDERS
+        assert ep.current_state.auto_reset_at is not None
+        # min(daily_dd=86400, loss_streak=3600) = 3600 s
+        expected = t0 + timedelta(seconds=3600)
+        assert ep.current_state.auto_reset_at == expected
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# GAP #1 — zero SL distance in PositionSizer
+# sizing.py L80-90
+# ════════════════════════════════════════════════════════════════════════════
+
+# ════════════════════════════════════════════════════════════════════════════
+# GAP #2 — leverage clamp + min_lot interaction
+# sizing.py L175-183
+# ════════════════════════════════════════════════════════════════════════════
+
+
+class TestGapSizingEdgeCases:
+    """GAP #1: zero SL distance → INVALID_SL_DISTANCE.
+    GAP #2: leverage clamp below min_lot → MAX_LEVERAGE_EXCEEDED.
+    """
+
+    def _signal_zero_sl(self) -> TradingSignal:
+        """Construct a TradingSignal with entry == stop_loss (zero SL distance)."""
+        from smc_platform.services.signal_service.signal_engine.dto import (
+            SignalFeatures,
+            SignalSetup,
+            TradingSignal,
+        )
+
+        entry = Decimal("100")
+        setup = SignalSetup(
+            structure_id="OB:ZERO",
+            structure_type="OB_BULL",
+            direction="LONG",
+            entry=entry,
+            stop_loss=entry,  # SL == entry → zero distance
+            take_profit=Decimal("200"),
+            rr=Decimal("1"),  # stored field, not validated against SL
+            timeframe="1h",
+            formed_at=_NOW - timedelta(minutes=5),
+        )
+        features = SignalFeatures(
+            impulse_atr_ratio=Decimal("2"),
+            structure_age_bars=4,
+            distance_to_entry_atr=Decimal("0.1"),
+            htf_trend_alignment=True,
+            fvg_present_in_zone=False,
+            sweep_recently=True,
+        )
+        return TradingSignal(
+            signal_id="ZERO-SL",
+            symbol=_SYM,
+            timeframe="1h",
+            direction="LONG",
+            entry=entry,
+            stop_loss=entry,  # zero distance
+            take_profit=Decimal("200"),
+            rr=Decimal("1"),
+            rule_score=Decimal("0.65"),
+            final_score=Decimal("0.65"),
+            setup=setup,
+            features=features,
+            structure_ids=["OB:ZERO"],
+            created_at=_NOW,
+            idempotency_key="LONG:OB:ZERO:0",
+            processing_time_ms=Decimal("0.1"),
+        )
+
+    def test_size_rejects_zero_sl_distance(self) -> None:
+        """GAP #1: entry == stop_loss → INVALID_SL_DISTANCE rejection."""
+        sizer = PositionSizer(RiskConfig())
+        sig = self._signal_zero_sl()
+        result = sizer.size(sig, Decimal("100000"), Decimal("100000"), _symbol_info())
+        assert result.approved is False
+        assert result.reason == RejectReason.INVALID_SL_DISTANCE
+
+    def test_size_zero_sl_does_not_raise(self) -> None:
+        """GAP #1: no ZeroDivisionError or InvalidOperation on zero SL distance."""
+        sizer = PositionSizer(RiskConfig())
+        sig = self._signal_zero_sl()
+        # Must not raise — just return a clean rejection
+        result = sizer.size(sig, Decimal("100000"), Decimal("100000"), _symbol_info())
+        assert result is not None
+        assert result.approved is False
+
+    def test_size_rejects_when_leverage_clamp_below_min_lot(self) -> None:
+        """GAP #2: leverage clamp → clamped quantity < min_lot → MAX_LEVERAGE_EXCEEDED.
+
+        Numbers chosen so that risk-based sizing produces exactly min_lot=1, but the
+        per-trade leverage that results (10x) exceeds max_leverage_clamp=2.  The clamp
+        tries to scale down to 2x, but the resulting quantity (0.2, rounded to step=1
+        → 0) is below min_lot=1, so the sizer must reject with MAX_LEVERAGE_EXCEEDED
+        (not BELOW_MIN_SIZE, which only fires on the *pre-clamp* quantity).
+
+        Derivation (base_risk_per_trade_pct=0.005, MEDIUM conf_mult=1.0, streak_mult=1.0):
+          equity=2000, entry=10000, stop_loss=9990 → sl_distance=10
+          risk_amount = 2000 * 0.005 * 1.0 = 10
+          raw_qty = 10 / 10 = 1 = min_lot → passes pre-clamp guard at L147
+          leverage = 1 * 10000 / 2000 = 5 > clamp=2 → clamp branch at L169
+          clamped_qty_raw = 2000 * 2 / 10000 = 0.4  →  round_down(0.4, 1) = 0 < 1
+          → MAX_LEVERAGE_EXCEEDED at L176
+        """
+        cfg = RiskConfig(max_leverage_clamp=Decimal("2"))
+        symbol_info = _symbol_info(
+            min_lot=Decimal("1"),
+            lot_step=Decimal("1"),
+        )
+        sig = _signal(
+            final_score=Decimal("0.65"),  # MEDIUM → composite=1.0
+            entry=Decimal("10000"),
+            stop_loss=Decimal("9990"),  # sl_distance=10
+            take_profit=Decimal("15000"),
+        )
+        result = PositionSizer(cfg).size(
+            sig,
+            equity=Decimal("2000"),
+            balance=Decimal("2000"),
+            symbol_info=symbol_info,
+        )
+        assert result.approved is False
+        assert result.reason == RejectReason.MAX_LEVERAGE_EXCEEDED
