@@ -357,17 +357,17 @@ class RiskManager:
         1. Build snapshot (Q-C2 — single lock acquisition).
         2. Emergency.tick(now, atr_ratio) using snapshot fields.
            Reject if halt level blocks new entries.
-        3. Short-allowed check.
-        4. Excessive loss streak (>= halt threshold) reject.
-        5. Symbol info (cached).
-        6. Sizer.calculate_size (with multipliers).
-        7. Sizer rejection paths (INVALID_SL_DISTANCE, BELOW_MIN_SIZE,
+           Note: CONSECUTIVE_LOSS_LIMIT fires here at loss_streak_halt_threshold,
+           so the emergency layer fully enforces Q4 loss-streak policy.
+        3. Symbol info (cached).
+        4. Sizer.calculate_size (with multipliers).
+        5. Sizer rejection paths (INVALID_SL_DISTANCE, BELOW_MIN_SIZE,
            EXCESSIVE_LOSS_STREAK, etc.).
-        8. Build proposed Order DTO.
-        9. ExposureLimits.check_all -> first failing reason.
-        10. Add pending reservation (Q-C1).
-        11. Post-reservation concurrency recheck.
-        12. Return APPROVED RiskDecision.
+        6. Build proposed Order DTO.
+        7. ExposureLimits.check_all -> first failing reason.
+        8. Add pending reservation (Q-C1).
+        9. Post-reservation concurrency recheck.
+        10. Return APPROVED RiskDecision.
         """
         decided_at = self._clock()
         confidence = self._config.derive_confidence(signal.final_score)
@@ -389,23 +389,11 @@ class RiskManager:
                 state_snapshot=state,
             )
 
-        # 3. Excessive loss streak (Q4) - hard reject before sizing
-        if state.consecutive_losses >= self._config.loss_streak_halt_threshold:
-            return self._make_rejection(
-                signal=signal,
-                reason=RejectReason.EXCESSIVE_LOSS_STREAK,
-                reject_details={"consecutive_losses": str(state.consecutive_losses)},
-                decided_at=decided_at,
-                emergency_state=emergency_state,
-                confidence=confidence,
-                state_snapshot=state,
-            )
-
-        # 4. Symbol info + short permission
+        # 3. Symbol info + short permission
         symbol_info = await self._symbol_cache.get(signal.symbol)
         is_short_allowed = await self._broker.is_short_allowed(signal.symbol)
 
-        # 5. Sizing
+        # 4. Sizing
         sized = self._sizer.size(
             signal=signal,
             equity=state.equity,
@@ -427,7 +415,7 @@ class RiskManager:
                 multipliers_breakdown=sized.multipliers_breakdown,
             )
 
-        # 6. Limits check
+        # 5. Limits check
         limit_result = self._limits.check(
             signal=signal,
             sized=sized,
@@ -448,7 +436,7 @@ class RiskManager:
                 multipliers_breakdown=sized.multipliers_breakdown,
             )
 
-        # 7. Reserve under lock (Q-C1)
+        # 6. Reserve under lock (Q-C1)
         reservation_id = self._build_order_id(signal.signal_id, decided_at)
         reservation = ReservationRecord(
             reservation_id=reservation_id,
@@ -478,7 +466,7 @@ class RiskManager:
                 multipliers_breakdown=sized.multipliers_breakdown,
             )
 
-        # 8. Post-insertion concurrency recheck (Q-C1 race-window defeat)
+        # 7. Post-insertion concurrency recheck (Q-C1 race-window defeat)
         post_state = await self._state.snapshot()
         effective = len(post_state.open_positions) + len(post_state.pending_reservations)
         if effective > self._config.max_concurrent_positions:
@@ -496,7 +484,7 @@ class RiskManager:
                 multipliers_breakdown=sized.multipliers_breakdown,
             )
 
-        # 9. Build Order DTO (intent)
+        # 8. Build Order DTO (intent) + return APPROVED
         order = Order(
             order_id=reservation_id,
             symbol=signal.symbol,

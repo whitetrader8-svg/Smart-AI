@@ -18,7 +18,7 @@ from __future__ import annotations
 from decimal import ROUND_DOWN, Decimal
 
 from smc_platform.services.signal_service.signal_engine.dto import TradingSignal
-from smc_platform.shared.domain.enums import Confidence, SignalDirection
+from smc_platform.shared.domain.enums import Confidence
 from smc_platform.shared.interfaces.dto import SymbolInfo
 
 from .config import RiskConfig
@@ -247,15 +247,10 @@ class PositionSizer:
 
         Uses Decimal quantize semantics — purely deterministic, no float.
         """
-        if step <= Decimal("0"):
+        if step <= Decimal("0"):  # pragma: no cover — lot_step has gt=0 Pydantic validator
             return value
         steps = (value / step).to_integral_value(rounding=ROUND_DOWN)
         return steps * step
-
-    @staticmethod
-    def direction_for(signal: TradingSignal) -> SignalDirection:
-        """Map the signal_engine literal direction onto the domain enum."""
-        return SignalDirection.LONG if signal.direction == "LONG" else SignalDirection.SHORT
 
     @staticmethod
     def _confidence_floor(_unused: TradingSignal) -> Confidence:  # pragma: no cover

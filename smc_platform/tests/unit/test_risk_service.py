@@ -1698,11 +1698,9 @@ class TestRiskManagerEvaluate:
                 )
             d = await mgr.evaluate(_signal())
             assert d.outcome == "REJECTED"
-            # Either EXCESSIVE_LOSS_STREAK (direct reject) or EMERGENCY_STOP_NEW_ORDERS
-            assert d.reject_reason in (
-                RejectReason.EXCESSIVE_LOSS_STREAK,
-                RejectReason.EMERGENCY_STOP_NEW_ORDERS,
-            )
+            # Emergency step 2 fires CONSECUTIVE_LOSS_LIMIT → STOP_NEW_ORDERS
+            # before the manager-level streak guard (which has been removed as dead code).
+            assert d.reject_reason == RejectReason.EMERGENCY_STOP_NEW_ORDERS
         finally:
             await mgr.shutdown()
 
