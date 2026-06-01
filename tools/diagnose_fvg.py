@@ -2,7 +2,7 @@ import re
 from pathlib import Path
 from re import Match
 
-root = Path("/Users/u000/white.worktrees/agents-diagnostic-fvg-ifvg-detection-tools")
+root = Path.cwd()
 
 print("=" * 80)
 print("FVG/IFVG Detection Diagnostic")
