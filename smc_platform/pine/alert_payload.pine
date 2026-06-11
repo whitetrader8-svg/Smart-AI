@@ -1,0 +1,40 @@
+// Reference Pine Script v5 alert payload for SMC live gateway (v1).
+// Documentation only — not executed by the Python backend.
+//
+// Configure TradingView alert webhook URL:
+//   POST https://<host>:8080/webhook/tradingview
+//   Content-Type: application/json
+//
+// Required env on the Python side:
+//   TV_WEBHOOK_PASSPHRASE=<same as passphrase below>
+//   BYBIT_API_KEY / BYBIT_API_SECRET
+
+//@version=5
+indicator("SMC Alert Payload Reference", overlay=true)
+
+passphrase = input.string("change-me", "Webhook passphrase")
+
+// Example placeholders — replace with your SMC detection logic.
+ob_high = high
+ob_low = low
+atr_val = ta.atr(14)
+formed_at_ns = str.tostring(time[1])
+bos_ns = str.tostring(time[2])
+
+payload = '{"passphrase":"' + passphrase + '",'
+    + '"alert_id":"' + str.tostring(timenow) + '-' + syminfo.ticker + '-' + timeframe.period + '",'
+    + '"symbol":"' + syminfo.ticker + '",'
+    + '"timeframe":"' + timeframe.period + '",'
+    + '"event_type":"OB_BULL",'
+    + '"formed_at":"' + str.format("{0,date,yyyy-MM-dd'T'HH:mm:ss'Z'}", time[1]) + '",'
+    + '"confirmed_at":"' + str.format("{0,date,yyyy-MM-dd'T'HH:mm:ss'Z'}", timenow) + '",'
+    + '"current_price":"' + str.tostring(close) + '",'
+    + '"current_atr":"' + str.tostring(atr_val) + '",'
+    + '"structure_id":"OB_BULL:' + syminfo.ticker + ':' + timeframe.period + ':' + formed_at_ns + '",'
+    + '"price_high":"' + str.tostring(ob_high) + '",'
+    + '"price_low":"' + str.tostring(ob_low) + '",'
+    + '"impulse_atr_ratio":"2.0",'
+    + '"originated_bos_id":"BOS_BULL:' + syminfo.ticker + ':' + timeframe.period + ':' + bos_ns + '"}'
+
+if barstate.isconfirmed
+    alert(payload, alert.freq_once_per_bar_close)

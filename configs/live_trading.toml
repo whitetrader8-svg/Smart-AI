@@ -1,0 +1,87 @@
+# Live trading service configuration (Iteration 8 — gateway v1)
+#
+# Credentials are env-only: BYBIT_API_KEY, BYBIT_API_SECRET, TV_WEBHOOK_PASSPHRASE
+# Loaded by tools/run_live.py
+
+[live]
+initial_symbol = "BTCUSDT"
+host = "0.0.0.0"
+port = 8080
+# risk_state_path = "data/risk_state.json"  # optional FileBasedRiskStatePersistence
+
+[gateway]
+allowed_symbols = ["BTCUSDT"]
+alert_dedup_ttl_seconds = 3600
+
+[signal_engine]
+signal_threshold = "0.3"
+min_rr = "1.5"
+sl_buffer_atr_mult = "0.25"
+tp_extension_rr = "2.0"
+session_utc_ranges = [[0, 24]]
+weight_rule = "1.0"
+weight_ml = "0.0"
+require_htf_alignment = false
+use_ob_midpoint_entry = true
+sweep_lookback_bars = 10
+
+[memory]
+snapshot_every_n_events = 1000
+snapshot_every_seconds = 3600
+dedup_window_days = 30
+max_active_structures_per_type = 50
+cache_recent_events_limit = 10000
+enable_snapshots = false
+
+# ── Risk (production-tuned; reconcile_on_startup=false for first deploy) ───────
+
+[risk]
+base_risk_per_trade_pct = "0.005"
+max_position_risk_pct = "0.0075"
+max_position_per_symbol_pct = "1.0"
+max_leverage_clamp = "3.0"
+reconcile_on_startup = false
+# persistence_path omitted — use live.risk_state_path or [risk] persistence_path when needed
+
+[exposure_limits]
+max_concurrent_positions = 5
+max_portfolio_risk_pct = "0.03"
+max_daily_new_positions = 20
+
+[loss_streak]
+halt_threshold = 6
+
+[loss_streak.multipliers]
+"2" = "0.75"
+"3" = "0.50"
+"4" = "0.30"
+"5" = "0.15"
+
+[drawdown]
+daily_dd_halt_pct = "0.03"
+weekly_dd_halt_pct = "0.07"
+monthly_dd_halt_pct = "0.10"
+equity_dd_peak_pct = "0.20"
+
+[confidence_multipliers]
+LOW = "0.5"
+MEDIUM = "1.0"
+HIGH = "1.5"
+
+[confidence_thresholds]
+LOW = "0.0"
+MEDIUM = "0.60"
+HIGH = "0.75"
+
+[emergency]
+data_disconnect_threshold_seconds = 60
+broker_disconnect_threshold_seconds = 60
+atr_spike_multiplier = "3.0"
+balance_safety_threshold = "100.0"
+daily_dd_auto_reset_seconds = 86400
+loss_streak_auto_reset_seconds = 86400
+pause_auto_reset_seconds = 3600
+
+[execution]
+testnet = true
+fill_timeout_seconds = 30.0
