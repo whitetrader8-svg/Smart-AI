@@ -1,0 +1,29 @@
+# Path A: Score Recalibration Experiment
+#
+# Diagnostic (Step 1) confirmed: htf_trend_alignment is ALWAYS 0 across all
+# emitted signals in bull_2024q1. Rule A applies: w_htf_align = 0.00,
+# redistribute 0.20 evenly (+0.10 impulse, +0.10 rr).
+#
+# HTF config: 15m → 4h alignment, require_htf_alignment = False.
+# All 8 sampled signals showed htf = 0.000 (4h trend not aligned with 15m setup).
+#
+# Weight deltas vs baseline:
+#   w_impulse:   0.30 → 0.40  (+0.10)
+#   w_rr:        0.20 → 0.30  (+0.10)
+#   w_htf_align: 0.20 → 0.00  (-0.20, dead weight)
+#   w_freshness and w_confluence: unchanged
+
+[signal]
+signal_threshold    = 0.40
+min_rr              = 1.5
+sl_buffer_atr_mult  = 1.0
+tp_extension_rr     = 2.0
+w_impulse           = 0.40
+w_freshness         = 0.20
+w_rr                = 0.30
+w_htf_align         = 0.00
+w_confluence        = 0.10
+
+[risk]
+daily_dd_halt_pct   = 8.0
+risk_per_trade_pct  = 0.5
