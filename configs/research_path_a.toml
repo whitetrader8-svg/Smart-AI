@@ -14,6 +14,7 @@
 #   w_freshness and w_confluence: unchanged
 
 [signal]
+freshness_decay_bars = 300    # was 100 — too short for 15m; OB retests routinely arrive later
 signal_threshold    = 0.40
 min_rr              = 1.5
 sl_buffer_atr_mult  = 1.0

@@ -56,6 +56,10 @@ class SignalEngineConfig(BaseModel, frozen=True):
     weight_rule: Decimal = Field(Decimal("1.0"), ge=Decimal("0"), le=Decimal("1"))
     weight_ml: Decimal = Field(Decimal("0.0"), ge=Decimal("0"), le=Decimal("1"))
 
+    # Freshness decay window: component = clip(1 - age_bars / freshness_decay_bars).
+    # 100 bars = 25h on 15m; OBs are often retested later — tune per timeframe.
+    freshness_decay_bars: int = Field(100, ge=1, le=10_000)
+
     # Rule-score component weights (sum ≈ 1.0)
     w_impulse: Decimal = Field(Decimal("0.30"), ge=Decimal("0"), le=Decimal("1"))
     w_freshness: Decimal = Field(Decimal("0.20"), ge=Decimal("0"), le=Decimal("1"))

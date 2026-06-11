@@ -172,11 +172,18 @@ class NaiveBacktestEngine:
         memory_repo = InMemoryRepository()
         memory = StructureMemory(symbol, self._memory_config, memory_repo)
         await memory.initialize()
+        # Simulated clock: SignalEngine must see *candle* time, not wall-clock
+        # time.  With the default wall clock every time-based feature is
+        # computed against ``datetime.now()`` while structures carry historical
+        # candle timestamps — structure_age_bars becomes ~years-in-bars, so
+        # freshness clips to 0 and sweep-confluence/dedup windows never match.
+        sim_now = candles[0].timestamp
         signal_engine = SignalEngine(
             symbol,
             self._signal_config,
             memory,
             news_provider=self._news,
+            clock=lambda: sim_now,
         )
 
         closed_trades: list[SimulatedTrade] = []
@@ -203,6 +210,7 @@ class NaiveBacktestEngine:
             await self._risk_manager.start()
 
         for candle in candles:
+            sim_now = candle.timestamp  # advance the simulated clock
             try:
                 # 1. Check exit on any open position
                 if open_trade is not None:

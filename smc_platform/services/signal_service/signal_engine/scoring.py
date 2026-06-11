@@ -3,7 +3,7 @@
 Component formulas (all clipped to ``[0, 1]``):
 
 - ``impulse``      = clip(impulse_atr_ratio / 3.0)         # 3·ATR impulse → 1.0
-- ``freshness``    = clip(1 - age_bars / 100)              # decays to 0 at 100 bars
+- ``freshness``    = clip(1 - age_bars / freshness_decay_bars)  # config decay window
 - ``rr``           = clip((rr - min_rr) / 2.0)             # min_rr → 0, min_rr+2 → 1
 - ``htf_align``    = 1.0 if features.htf_trend_alignment else 0.0
 - ``confluence``   = (fvg_present + sweep_recently) / 2.0
@@ -21,7 +21,6 @@ _ZERO = Decimal("0")
 _ONE = Decimal("1")
 _TWO = Decimal("2")
 _THREE = Decimal("3")
-_HUNDRED = Decimal("100")
 
 
 def _clip01(value: Decimal) -> Decimal:
@@ -39,7 +38,9 @@ def rule_based_score(
 ) -> Decimal:
     """Weighted sum of feature components in ``[0, 1]``."""
     impulse_c = _clip01(features.impulse_atr_ratio / _THREE)
-    freshness_c = _clip01(_ONE - Decimal(features.structure_age_bars) / _HUNDRED)
+    freshness_c = _clip01(
+        _ONE - Decimal(features.structure_age_bars) / Decimal(config.freshness_decay_bars)
+    )
     rr_c = _clip01((rr - config.min_rr) / _TWO)
     htf_c = _ONE if features.htf_trend_alignment else _ZERO
     fvg_part = _ONE if features.fvg_present_in_zone else _ZERO
