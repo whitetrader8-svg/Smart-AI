@@ -1,0 +1,30 @@
+# 4H Timeframe Experiment — SMC on higher timeframe
+#
+# Hypothesis: institutional OBs are more significant on 4H, and the 1D trend
+# (HTF) actually trends — so w_htf_align is restored to 0.10.
+#
+# NOTE on HTF: the backtest feeds only 4H candles to one SMCEngine, so memory
+# never sees 1D BOS/CHoCH events and get_trend_context("1d") would always be
+# RANGE.  The research runner precomputes the 1D trend timeline by running the
+# production SMCEngine over 1D-resampled candles (trend effective from day
+# close — no lookahead) and serves it to the signal engine at sim-time.
+#
+# freshness_decay_bars = 50 on 4H = ~8 days decay window (was 300 x 15m = ~3
+# days).  An OB older than 8 days scores 0 freshness.
+
+[signal]
+signal_threshold    = 0.40
+min_rr              = 1.5
+sl_buffer_atr_mult  = 1.0
+tp_extension_rr     = 2.0
+w_impulse           = 0.40
+w_freshness         = 0.20
+w_rr                = 0.30
+w_htf_align         = 0.10   # restore: 1D trend actually works on 4H
+w_confluence        = 0.10
+freshness_decay_bars = 50    # 50 x 4H = 200 hours decay window
+htf_alignment_map   = {"4h" = "1d"}
+
+[risk]
+daily_dd_halt_pct   = 8.0
+risk_per_trade_pct  = 0.5
