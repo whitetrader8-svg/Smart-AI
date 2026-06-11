@@ -1,5 +1,6 @@
 """In-memory BrokerProvider stub for tests."""
 
+import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -43,6 +44,12 @@ class MockBrokerProvider(BrokerProvider):
 
     Args:
         positions: Pre-seeded positions. Defaults to empty.
+        shorts_allowed: Whether SHORT signals are allowed.
+        balance: Initial balance snapshot.
+        symbol_info: Symbol metadata returned by ``get_symbol_info``.
+        live_order_stream: If True, ``stream_order_updates`` blocks on an
+            internal queue fed by :meth:`push_order_update` (terminated by
+            :meth:`end_order_updates`) instead of ending immediately.
     """
 
     def __init__(
@@ -52,6 +59,7 @@ class MockBrokerProvider(BrokerProvider):
         shorts_allowed: bool = True,
         balance: Balance | None = None,
         symbol_info: SymbolInfo | None = None,
+        live_order_stream: bool = False,
     ) -> None:
         self._orders: dict[str, Order] = {}
         self._positions: dict[str, Position] = {p.position_id: p for p in (positions or [])}
@@ -61,6 +69,11 @@ class MockBrokerProvider(BrokerProvider):
         self._last_heartbeat: datetime = datetime.now(_UTC)
         self._balance: Balance = balance or _DEFAULT_BALANCE
         self._symbol_info: SymbolInfo = symbol_info or _DEFAULT_SYMBOL_INFO
+        self._live_order_stream: bool = live_order_stream
+        self._order_update_queue: asyncio.Queue[OrderUpdate | None] = asyncio.Queue()
+        self._place_failure: Exception | None = None
+        self.protective_params: dict[str, tuple[Decimal, Decimal]] = {}
+        self.cancel_requests: list[str] = []
 
     # ── Connection ─────────────────────────────────────────────────────────────
 
@@ -92,6 +105,10 @@ class MockBrokerProvider(BrokerProvider):
 
     async def place_order(self, order: Order) -> OrderResult:
         """Accept the order, assign a broker ID, store as SUBMITTED."""
+        if self._place_failure is not None:
+            failure = self._place_failure
+            self._place_failure = None
+            raise failure
         self._order_counter += 1
         broker_id = f"BROKER-{self._order_counter:06d}"
         now = datetime.now(_UTC)
@@ -110,8 +127,21 @@ class MockBrokerProvider(BrokerProvider):
         )
         return OrderResult(order_id=broker_id, status=OrderStatus.SUBMITTED)
 
+    async def place_order_protected(
+        self,
+        order: Order,
+        *,
+        take_profit: Decimal,
+        stop_loss: Decimal,
+    ) -> OrderResult:
+        """Accept the order recording its TP/SL protection parameters."""
+        result = await self.place_order(order)
+        self.protective_params[order.order_id] = (take_profit, stop_loss)
+        return result
+
     async def cancel_order(self, order_id: str) -> bool:
         """Mark the order CANCELLED if it exists and is not terminal."""
+        self.cancel_requests.append(order_id)
         if order_id not in self._orders:
             return False
         order = self._orders[order_id]
@@ -189,6 +219,17 @@ class MockBrokerProvider(BrokerProvider):
     # ── Streaming updates ──────────────────────────────────────────────────────
 
     async def stream_order_updates(self) -> AsyncIterator[OrderUpdate]:
+        if self._live_order_stream:
+
+            async def _live() -> AsyncGenerator[OrderUpdate, None]:
+                while True:
+                    update = await self._order_update_queue.get()
+                    if update is None:
+                        return
+                    yield update
+
+            return _live()
+
         async def _empty() -> AsyncGenerator[OrderUpdate, None]:
             return
             yield  # make it an async generator
@@ -203,6 +244,18 @@ class MockBrokerProvider(BrokerProvider):
         return _empty()
 
     # ── Test helpers ───────────────────────────────────────────────────────────
+
+    def push_order_update(self, update: OrderUpdate) -> None:
+        """Queue an order update for the live stream (test helper)."""
+        self._order_update_queue.put_nowait(update)
+
+    def end_order_updates(self) -> None:
+        """Terminate the live order-update stream (test helper)."""
+        self._order_update_queue.put_nowait(None)
+
+    def fail_next_place_order(self, failure: Exception) -> None:
+        """Make the next ``place_order`` call raise *failure* (test helper)."""
+        self._place_failure = failure
 
     def seed_position(self, position: Position) -> None:
         """Add a pre-built position for test setup."""

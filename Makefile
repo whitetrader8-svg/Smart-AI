@@ -38,12 +38,17 @@ test-critical:
 	    tests/unit/test_structure_memory.py \
 	    tests/unit/test_signal_engine.py \
 	    tests/unit/test_risk_service.py \
+	    tests/unit/test_order_manager.py \
+	    tests/unit/test_execution_engine.py \
+	    tests/unit/test_bybit_mapping.py \
+	    tests/unit/test_bybit_provider.py \
 	    --cov=shared/domain \
 	    --cov=shared/validators \
 	    --cov=services/signal_service/smc \
 	    --cov=services/signal_service/memory \
 	    --cov=services/signal_service/signal_engine \
 	    --cov=services/risk_service \
+	    --cov=services/execution_service \
 	    --cov-fail-under=92 \
 	    --cov-report=term-missing \
 	    --override-ini="addopts="
