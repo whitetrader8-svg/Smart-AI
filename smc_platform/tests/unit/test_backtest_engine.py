@@ -665,8 +665,14 @@ class TestIntegration:
 
 _HEALTH = [HealthCheck.too_slow, HealthCheck.function_scoped_fixture]
 
+# Each example runs a full 200-300-candle backtest (~200-350 ms) — far beyond
+# hypothesis's default 200 ms per-example deadline, which targets unit-sized
+# tests.  The deadline is a flakiness guard, not a correctness property, so it
+# is disabled for these integration-grade property tests.
+_SLOW_SETTINGS = settings(max_examples=100, suppress_health_check=_HEALTH, deadline=None)
 
-@settings(max_examples=100, suppress_health_check=_HEALTH)
+
+@_SLOW_SETTINGS
 @given(seed=st.integers(min_value=0, max_value=10_000))
 async def test_hypothesis_random_walk_no_errors(seed: int) -> None:
     """Engine must not raise on any valid random-walk input."""
@@ -676,7 +682,7 @@ async def test_hypothesis_random_walk_no_errors(seed: int) -> None:
     assert result.bars_processed == 200
 
 
-@settings(max_examples=100, suppress_health_check=_HEALTH)
+@_SLOW_SETTINGS
 @given(seed=st.integers(min_value=0, max_value=10_000))
 async def test_hypothesis_trades_le_signals(seed: int) -> None:
     eng = _engine()
@@ -685,7 +691,7 @@ async def test_hypothesis_trades_le_signals(seed: int) -> None:
     assert result.metrics.total_trades <= result.metrics.total_signals
 
 
-@settings(max_examples=100, suppress_health_check=_HEALTH)
+@_SLOW_SETTINGS
 @given(seed=st.integers(min_value=0, max_value=10_000))
 async def test_hypothesis_win_rate_unit_interval(seed: int) -> None:
     eng = _engine()
@@ -694,7 +700,7 @@ async def test_hypothesis_win_rate_unit_interval(seed: int) -> None:
     assert Decimal("0") <= result.metrics.win_rate <= Decimal("1")
 
 
-@settings(max_examples=100, suppress_health_check=_HEALTH)
+@_SLOW_SETTINGS
 @given(seed=st.integers(min_value=0, max_value=10_000))
 async def test_hypothesis_profit_factor_non_negative(seed: int) -> None:
     eng = _engine()
@@ -704,7 +710,7 @@ async def test_hypothesis_profit_factor_non_negative(seed: int) -> None:
     assert pf is None or pf >= Decimal("0")
 
 
-@settings(max_examples=100, suppress_health_check=_HEALTH)
+@_SLOW_SETTINGS
 @given(seed=st.integers(min_value=0, max_value=10_000))
 async def test_hypothesis_pnl_sum_invariant(seed: int) -> None:
     """sum(trade.net_pnl) == metrics.total_pnl exactly."""
