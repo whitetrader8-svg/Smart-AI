@@ -8,6 +8,7 @@ being silently coerced.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -66,6 +67,28 @@ _BYBIT_TO_STATUS: Mapping[str, OrderStatus] = {
 # Bybit triggerDirection: 1 = trigger on rise, 2 = trigger on fall.
 _TRIGGER_DIRECTION_RISE = 1
 _TRIGGER_DIRECTION_FALL = 2
+
+# Bybit caps orderLinkId at 45 characters; internal order ids are longer
+# structured strings, so they are compressed to a fixed-length digest prefix.
+_ORDER_LINK_ID_LENGTH = 36
+
+
+def order_link_id(order_id: str) -> str:
+    """Derive the Bybit ``orderLinkId`` for a client *order_id*.
+
+    Bybit rejects ``orderLinkId`` values longer than 45 characters
+    (retCode=10001) while internal order ids are ~80-character structured
+    strings.  A truncated SHA-256 digest is deterministic, so the broker-side
+    idempotency guarantee is preserved: resubmitting the same intent always
+    produces the same link id.
+
+    Args:
+        order_id: Internal client order identifier of any length.
+
+    Returns:
+        Lowercase hex digest prefix, exactly 36 characters.
+    """
+    return hashlib.sha256(order_id.encode()).hexdigest()[:_ORDER_LINK_ID_LENGTH]
 
 
 def to_decimal(value: object) -> Decimal | None:
@@ -151,8 +174,9 @@ def order_create_payload(
 ) -> dict[str, object]:
     """Build the ``POST /v5/order/create`` body for *order*.
 
-    The client ``order_id`` is sent as ``orderLinkId`` (Bybit's idempotency
-    key), so duplicate submissions of the same intent are rejected broker-side.
+    A digest of the client ``order_id`` (see :func:`order_link_id`) is sent
+    as ``orderLinkId`` (Bybit's idempotency key), so duplicate submissions of
+    the same intent are rejected broker-side.
 
     Args:
         order: Domain order to submit.
@@ -177,7 +201,7 @@ def order_create_payload(
         if order.order_type in {OrderType.MARKET, OrderType.STOP}
         else "Limit",
         "qty": str(order.quantity),
-        "orderLinkId": order.order_id,
+        "orderLinkId": order_link_id(order.order_id),
     }
     if order.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT}:
         # Validated non-None by the Order model for these types.
@@ -235,8 +259,9 @@ def order_amend_payload(
 def ws_order_update(item: Mapping[str, Any]) -> OrderUpdate:
     """Map a private-WS ``order`` topic item onto :class:`OrderUpdate`.
 
-    Prefers ``orderLinkId`` (our client id) so updates resolve even when
-    they race ahead of the REST placement acknowledgement.
+    Prefers ``orderLinkId`` (digest of our client id, translated back to the
+    client ``order_id`` by the provider) so updates resolve even when they
+    race ahead of the REST placement acknowledgement.
     """
     order_id = item.get("orderLinkId") or item["orderId"]
     return OrderUpdate(

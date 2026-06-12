@@ -65,6 +65,9 @@ class BybitBrokerProvider(BrokerProvider):
         self._rest = rest or BybitRestClient(config, clock=clock)
         self._ws = ws or BybitPrivateWebSocket(config)
         self._symbol_by_order_id: dict[str, str] = {}
+        # orderLinkId (≤45-char digest) → client order_id; lets WS order
+        # updates resolve back to the internal id (see mapping.order_link_id).
+        self._client_id_by_link_id: dict[str, str] = {}
 
     async def aclose(self) -> None:
         """Close the WebSocket and the owned HTTP client."""
@@ -90,6 +93,7 @@ class BybitBrokerProvider(BrokerProvider):
     # ── Order management ───────────────────────────────────────────────────
 
     async def place_order(self, order: Order) -> OrderResult:
+        self._register_link_id(order)
         return await self._place(
             mapping.order_create_payload(order, category=self._config.category)
         )
@@ -111,6 +115,7 @@ class BybitBrokerProvider(BrokerProvider):
         Returns:
             :class:`OrderResult` with the broker-assigned ``order_id``.
         """
+        self._register_link_id(order)
         payload = mapping.order_create_payload(
             order,
             category=self._config.category,
@@ -118,6 +123,14 @@ class BybitBrokerProvider(BrokerProvider):
             stop_loss=stop_loss,
         )
         return await self._place(payload)
+
+    def _register_link_id(self, order: Order) -> None:
+        """Remember the digest → client-id pair before the order leaves us.
+
+        Registered ahead of the REST call so WS updates that race the
+        placement acknowledgement still translate to the client ``order_id``.
+        """
+        self._client_id_by_link_id[mapping.order_link_id(order.order_id)] = order.order_id
 
     async def _place(self, payload: dict[str, object]) -> OrderResult:
         result = await self._rest.post("/v5/order/create", payload)
@@ -236,7 +249,11 @@ class BybitBrokerProvider(BrokerProvider):
 
         async def _generate() -> AsyncIterator[OrderUpdate]:
             async for item in self._ws.updates(ORDER_TOPIC):
-                yield mapping.ws_order_update(item)
+                update = mapping.ws_order_update(item)
+                client_id = self._client_id_by_link_id.get(update.order_id)
+                if client_id is not None:
+                    update = update.model_copy(update={"order_id": client_id})
+                yield update
 
         return _generate()
 

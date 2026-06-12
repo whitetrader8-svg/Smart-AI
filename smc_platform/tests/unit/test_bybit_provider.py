@@ -19,6 +19,7 @@ import pytest
 from pydantic import SecretStr
 
 from smc_platform.services.execution_service.config import ExecutionConfig
+from smc_platform.services.execution_service.providers.bybit import mapping
 from smc_platform.services.execution_service.providers.bybit.provider import (
     BybitBrokerProvider,
 )
@@ -370,7 +371,8 @@ class TestProvider:
         assert result.order_id == "B1"
         assert result.status is OrderStatus.SUBMITTED
         body = seen[0]
-        assert body["orderLinkId"] == "ORD:SIG-1:abc"
+        assert body["orderLinkId"] == mapping.order_link_id("ORD:SIG-1:abc")
+        assert len(body["orderLinkId"]) <= 45
         assert body["takeProfit"] == "53000"
         assert body["stopLoss"] == "49000"
         assert body["tpslMode"] == "Full"
@@ -610,18 +612,20 @@ class TestProvider:
         await provider.ping()
         assert (await provider.last_heartbeat_at()) == _NOW
 
-    async def test_stream_order_updates_maps_items(self) -> None:
+    async def test_stream_order_updates_translates_link_id_to_client_id(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
-            return _ok({})
+            return _ok({"orderId": "B1"})
 
         provider, ws = _provider(handler)
+        await provider.place_order(_order())
+        # Bybit echoes back the digest link id, not the full client order_id.
         ws.route(
             {
                 "topic": "order",
                 "data": [
                     {
                         "orderId": "B1",
-                        "orderLinkId": "ORD:SIG-1:abc",
+                        "orderLinkId": mapping.order_link_id("ORD:SIG-1:abc"),
                         "orderStatus": "Filled",
                         "cumExecQty": "0.5",
                         "avgPrice": "50010",
@@ -636,6 +640,31 @@ class TestProvider:
         assert update.status is OrderStatus.FILLED
         assert update.average_price == Decimal("50010")
         assert ws.started
+
+    async def test_stream_order_updates_unknown_link_id_passes_through(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return _ok({})
+
+        provider, ws = _provider(handler)
+        ws.route(
+            {
+                "topic": "order",
+                "data": [
+                    {
+                        "orderId": "B9",
+                        "orderLinkId": "external-order",
+                        "orderStatus": "Filled",
+                        "cumExecQty": "0.5",
+                        "avgPrice": "50010",
+                        "updatedTime": _NOW_MS,
+                    }
+                ],
+            }
+        )
+        stream = await provider.stream_order_updates()
+        update = await anext(stream)
+        assert update.order_id == "external-order"
+        assert update.status is OrderStatus.FILLED
 
     async def test_stream_position_updates_skips_flat(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

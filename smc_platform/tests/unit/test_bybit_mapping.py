@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from smc_platform.services.execution_service.providers.bybit import mapping
 from smc_platform.shared.domain.enums import (
@@ -111,6 +113,23 @@ class TestScalars:
 # ════════════════════════════════════════════════════════════════════════════
 
 
+class TestOrderLinkId:
+    def test_deterministic_and_bounded(self) -> None:
+        long_id = "ORD:SIG:LONG:OB_BULL:BTCUSDT:15m:1781273185549:1781274085549478912:5f224b51"
+        link_id = mapping.order_link_id(long_id)
+        assert link_id == mapping.order_link_id(long_id)
+        assert len(link_id) == 36
+
+    def test_distinct_ids_do_not_collide(self) -> None:
+        assert mapping.order_link_id("ORD:1") != mapping.order_link_id("ORD:2")
+
+    @given(st.text(min_size=1, max_size=200))
+    def test_always_within_bybit_limit(self, order_id: str) -> None:
+        link_id = mapping.order_link_id(order_id)
+        assert len(link_id) <= 45
+        assert all(c in "0123456789abcdef" for c in link_id)
+
+
 class TestOrderCreatePayload:
     def test_market_order(self) -> None:
         body = mapping.order_create_payload(_order(), category="linear")
@@ -120,8 +139,9 @@ class TestOrderCreatePayload:
             "side": "Buy",
             "orderType": "Market",
             "qty": "0.5",
-            "orderLinkId": "ORD:SIG-1:abc",
+            "orderLinkId": mapping.order_link_id("ORD:SIG-1:abc"),
         }
+        assert len(str(body["orderLinkId"])) <= 45
 
     def test_market_order_with_protection(self) -> None:
         body = mapping.order_create_payload(
